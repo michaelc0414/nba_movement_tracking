@@ -1,90 +1,94 @@
 # NBA Movement Tracking
 
-Turning ordinary basketball video into player-tracking data: where every player is on the court, in feet, on every frame.
+I'm building a pipeline that takes regular basketball video and turns it into player tracking data: where every player is on the court, in feet, for every frame.
 
-![Tracker output on an NBA broadcast (left) projected onto a half-court diagram (right)](docs/images/tracking_court_view.jpg)
-*Left: detections and track IDs on the broadcast (green = projected inside the half court, orange = outside it). Right: the same frame on a court diagram. Track IDs already in the high 20s by frame 200 show the main open problem: ID switching.*
+![The tracker running on an NBA broadcast next to a court diagram of where it thinks everyone is](docs/images/tracking_court_view.jpg)
+*Left is the tracker running on the broadcast (green boxes are players it places inside the half court, orange are outside it). Right is the same frame plotted on a court diagram. The IDs are already in the high 20s by frame 200, which is the biggest problem I'm working on right now.*
 
-## Why
+## Why I'm doing this
 
-Optical player tracking (SportVU, Second Spectrum, Hawk-Eye) only exists where an arena has installed a multi-camera rig. College, high school, international, and older games have video but no tracking data. This project builds that tracking from a single camera feed, first for NBA broadcasts and next for Western Washington University games filmed from a fixed camera.
+The NBA has had optical tracking for years (SportVU, then Second Spectrum, now Hawk-Eye), but it only works in arenas that have a whole camera system installed. College, high school, international, and older games just have video. I want to see how close I can get to that kind of data using one camera. I'm starting with NBA broadcasts and then moving to Western Washington University games filmed from a fixed camera.
 
-## Current status (December 2026)
+## Where it's at (December 2026)
 
-This is an active research codebase, not a finished tool. Results below come from one 425-frame broadcast clip (2023 West first round, Golden State at Sacramento, Game 7).
+This is still very much a research project. Everything below comes from testing on one clip that's 425 frames long, from Game 7 of the 2023 West first round (Warriors at Kings).
 
-| Stage | Status | Notes |
+| Piece | Status | Notes |
 |---|---|---|
-| Player detection | Working | YOLO26n fine-tuned on labeled broadcast frames after a 30-iteration hyperparameter search. Final model validation: precision 0.970, recall 0.968, mAP50 0.985, mAP50-95 0.763. The tracking results below still use the best checkpoint from the search; switching to the final model is pending |
-| Court calibration | Working (one reference frame) | Click court landmarks once, fit a homography, map each player's foot point to court feet |
-| Camera motion | In progress | Per-frame ORB feature warp back to the reference frame, so pans and zooms don't move stationary players on the map |
-| Multi-object tracking | **Main open problem** | Best tracker produces 34 unique IDs on a clip with roughly 12 people on screen |
-| Player identity | Early | Jersey-number OCR with per-track voting, then merging tracks that share a number |
-| Team-color gating | Tried, disabled | Blocking cross-team matches by jersey color over-blocked badly (IDs went from 34 to 1,244), so it is off until reworked |
+| Player detection | Working | I fine tuned YOLO26n on broadcast frames I labeled, after running a 30 round hyperparameter search. The final model gets 0.970 precision, 0.968 recall, 0.985 mAP50 and 0.763 mAP50-95 on validation. The tracking results below still use the best checkpoint from the search since I haven't swapped the final model in yet |
+| Court calibration | Working off one frame | I click court landmarks on one frame, fit a homography, and use it to map each player's feet to court coordinates |
+| Camera movement | In progress | The broadcast camera pans and zooms constantly, so I match features between each frame and the calibration frame to undo that movement. Without it, players standing still look like they're sliding around the court |
+| Tracking | Biggest problem | The best tracker gives 34 different IDs on a clip that only has about 12 people on screen at a time |
+| Player identity | Early | Reading jersey numbers with OCR, voting on a number for each track, then combining tracks that land on the same number |
+| Team color filter | Tried it, turned it off | The idea was to stop the tracker from matching players across teams based on jersey color. It blocked way too much and the ID count went from 34 to 1,244 |
 
-### Tracker bakeoff
+### Comparing trackers
 
-Same detector, same clip, swapping only the tracker (all via [boxmot](https://github.com/mikel-brostrom/boxmot)):
+I kept the detector and the clip the same and only swapped out the tracker (all of them come from [boxmot](https://github.com/mikel-brostrom/boxmot)):
 
-| Tracker | Unique IDs | Mean active tracks | Short tracks (<30 frames) | Fragmentation ratio |
+| Tracker | Unique IDs | Avg tracks on screen | Short tracks (under 30 frames) | Fragmentation ratio |
 |---|---|---|---|---|
 | **BoT-SORT** | **34** | 12.2 | **9** | **2.12** |
 | DeepOCSORT | 34 | 11.2 | 9 | 2.43 |
 | BoostTrack | 52 | 11.6 | 16 | 3.47 |
 | StrongSORT | 60 | 12.5 | 25 | 3.53 |
 
-Fragmentation ratio is unique IDs divided by the most players visible at once; 1.0 means every person kept a single ID for the whole clip. These are proxy metrics; there is no hand-labeled ground truth for this clip yet.
+Fragmentation ratio is the number of unique IDs divided by the most players on screen at once, so 1.0 would mean everyone kept the same ID the whole clip. I don't have ground truth labels for this clip yet, so these are rough comparisons and not official tracking metrics like HOTA or IDF1.
 
-Why IDs switch: the broadcast camera pans and zooms, which throws off motion prediction; teammates wear identical uniforms, so appearance features can't tell them apart; and players leave the frame long enough for their tracks to expire.
+From what I've seen, IDs keep switching for three reasons:
 
-### Jersey numbers as identity
+- The camera pans and zooms, which throws off the tracker's motion prediction.
+- Teammates wear the same uniform, so the appearance model has a hard time telling them apart.
+- Players leave the frame long enough for their track to expire, then come back with a new ID.
 
-![Grid of crops from one track with jersey OCR reads of 41](docs/images/jersey_ocr_track.jpg)
+### Using jersey numbers for identity
 
-Sampled crops from one track: OCR reads "41" on 13 of 20 crops with 100% agreement. Across the clip, 9 of 27 tracks get a confident jersey number and merging by number takes 34 IDs to 32. A trajectory sanity check (flagging physically impossible frame-to-frame jumps) caught one merge that stitched two different players together, so merges need a spatial check before they can be trusted.
+![Crops from one track with the OCR reading 41 on most of them](docs/images/jersey_ocr_track.jpg)
 
-### Court calibration check
+These are crops from one track. OCR read "41" on 13 of the 20 crops and every read agreed. Across the whole clip, 9 of the 27 tracks got a confident number, and merging tracks with the same number only brought the count from 34 down to 32. I also wrote a sanity check that flags jumps a real player couldn't make between two frames, and it caught one merge that glued two different players together. So merging by jersey number needs some kind of location check before I can trust it.
 
-![Projected court lines drawn over the calibration frame](docs/images/homography_check.jpg)
+### Checking the court calibration
 
-Court lines projected back onto the broadcast through the fitted homography. Where the colored lines sit on the painted lines, the court-to-pixel mapping is right.
+![Court lines projected back onto the broadcast frame](docs/images/homography_check.jpg)
+
+These are the court lines projected back onto the broadcast using the homography. Wherever the colored lines sit on top of the painted lines, the mapping is right.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Broadcast clip] --> B[YOLO player detection]
-    B --> C[BoT-SORT tracking<br/>+ OSNet ReID]
-    C --> D[Foot point to court feet<br/>via homography]
-    D --> E[Camera drift correction]
-    E --> F[Fragment merge,<br/>gap fill, smoothing]
-    F --> G[Jersey OCR identity]
-    G --> H[(Parquet: frame, track,<br/>court x/y)]
+    A[Broadcast clip] --> B[Player detection<br/>YOLO]
+    B --> C[Tracking<br/>BoT-SORT + OSNet ReID]
+    C --> D[Map feet to the court<br/>with the homography]
+    D --> E[Undo camera movement]
+    E --> F[Merge fragments,<br/>fill gaps, smooth]
+    F --> G[Jersey number OCR]
+    G --> H[(Parquet file:<br/>frame, track, court x/y)]
     H --> I[Court diagram video]
-    K[Click-to-calibrate<br/>reference frame] -.-> D
+    K[Click to calibrate<br/>one frame] -.-> D
 ```
 
-## Repository layout
+## What's in the repo
 
 ```
 src/
-  track_transform.py          main pass: detect, track, project to court, write parquet + annotated video
-  annotate_keypoints.py       click court landmarks on a frame, fit and save the homography
-  verify_homography.py        draw projected court lines over a frame to check calibration
-  correct_camera_drift.py     per-frame camera-motion correction before projecting to the court
-  smooth_tracks.py            merge track fragments, drop noise, fill gaps, smooth positions
-  identify_tracks.py          jersey OCR voting per track, merge tracks by jersey number
-  visualize_court.py          side-by-side broadcast + court diagram video
-  tracker_bakeoff.py          run several trackers on the same clips and log metrics
-  team_gate.py                jersey-color team clustering and a team-gated tracker (disabled)
-  fetch_clips.py              download per-play NBA video clips via nba_api
-  sportvu_loader.py           load public 2015-16 SportVU tracking data for validation
-  ...                         diagnostics (OCR read rates, ID switches, trajectory sanity checks)
+  track_transform.py          main pass: detects, tracks, projects to the court, saves a parquet file and an annotated video
+  annotate_keypoints.py       click court landmarks on a frame and save the homography
+  verify_homography.py        draws the projected court lines over a frame so I can check the calibration
+  correct_camera_drift.py     undoes camera movement frame by frame before projecting to the court
+  smooth_tracks.py            merges track fragments, drops noise, fills gaps, smooths positions
+  identify_tracks.py          votes on a jersey number for each track and merges tracks with the same number
+  visualize_court.py          puts the broadcast and the court diagram side by side
+  tracker_bakeoff.py          runs several trackers on the same clips and logs stats
+  team_gate.py                groups players into teams by jersey color, plus the team filtered tracker (turned off)
+  fetch_clips.py              downloads NBA play by play video clips with nba_api
+  sportvu_loader.py           loads the public 2015-16 SportVU tracking data to compare against
+  ...                         diagnostics for OCR read rates, ID switches, and trajectory checks
 ```
 
 ## Running it
 
-The scripts currently assume Windows, an NVIDIA GPU, and some paths set at the top of each file. Model weights, footage, and outputs are not in the repo.
+Right now the scripts assume Windows, an NVIDIA GPU, and some paths that are set at the top of each file. Model weights, footage, and outputs aren't in the repo.
 
 ```powershell
 python -m venv .venv
@@ -92,17 +96,17 @@ python -m venv .venv
 pip install ultralytics boxmot opencv-contrib-python-headless easyocr pandas pyarrow scikit-learn mplbasketball nba_api
 ```
 
-Use `opencv-contrib-python-headless` only; having `opencv-python` installed alongside it breaks EasyOCR.
+Only install `opencv-contrib-python-headless`. If `opencv-python` is installed too, it conflicts with EasyOCR.
 
 ```powershell
-# 1. calibrate the court on a reference frame
+# 1. calibrate the court on one frame
 python src/annotate_keypoints.py --frame data/frames/frame1_test.png --out models/homography_frame1.npy
 python src/verify_homography.py --frame data/frames/frame1_test.png
 
-# 2. detect + track + project (edit the clip/weights paths at the top of the file)
+# 2. detect, track, and project (set the clip and weights paths at the top of the file first)
 python src/track_transform.py
 
-# 3. correct camera drift, clean up tracks, render the court view
+# 3. undo camera movement, clean up the tracks, and render the court view
 python src/correct_camera_drift.py --clip data/clips/test_clip.mp4 --parquet data/parquet/test_clip_trackingNEW1.parquet --out data/parquet/test_clip_corrected.parquet
 python src/smooth_tracks.py --parquet data/parquet/test_clip_corrected.parquet --out data/parquet/test_clip_smoothed.parquet
 python src/visualize_court.py --annotated data/clips/test_clip_transformedNEW1.mp4 --parquet data/parquet/test_clip_smoothed.parquet --out data/court_viz/test_clip.mp4
@@ -110,9 +114,9 @@ python src/visualize_court.py --annotated data/clips/test_clip_transformedNEW1.m
 
 ## What's next
 
-- Restructure the scripts into an installable Python package with a single CLI, per-venue config files (NBA broadcast vs. a fixed-camera college gym), and tests.
-- Keep driving down ID switches: better association during camera motion, stronger identity signals, and offline stitching of track fragments.
+- Clean the scripts up into an installable Python package with one CLI, a config file for each venue (NBA broadcast vs a college gym with a fixed camera), and tests.
+- Keep chipping away at ID switching: better matching while the camera moves, stronger identity signals, and stitching track fragments back together after the fact.
 
-## Footage
+## About the footage
 
-Images in this README are stills from NBA broadcast footage, shown only to illustrate the current state of the research. The footage belongs to its rights holders and is not distributed in this repository.
+The images here are stills from NBA broadcast footage. I'm only using them to show where the project is at. The footage belongs to its rights holders and isn't included in this repo.
