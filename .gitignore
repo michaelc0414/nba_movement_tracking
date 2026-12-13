@@ -2,19 +2,16 @@
 .claude/
 __pycache__/
 *.pyc
-data/clips/
-data/frames/
-data/output/
-data/parquet/
-models/
 .env
+
+# all pipeline inputs/outputs: broadcast footage, frames, parquet, diagnostics
+data/
+models/
+runs/
 *.mp4
 *.avi
-data/tuning/train/
-data/tuning/dev/
-data/tuning/test/
-data/tuning/data.yaml
-runs/
+
+# private planning docs
 PHASE_2A_RUN.md
 PROJECT_PLAN.md
 project_context_new_chat.md

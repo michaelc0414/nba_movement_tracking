@@ -1,7 +1,8 @@
 import cv2
 import numpy as np
 from ultralytics import YOLO
-from boxmot import BotSort
+# boxmot v17+ removed top-level re-exports; import from submodule
+from boxmot.trackers.botsort.botsort import BotSort
 from pathlib import Path
 import pandas as pd
 import pyarrow as pa
@@ -70,7 +71,7 @@ def merge_fragmented_tracks(df, max_frame_gap=30, max_pixel_dist=75):
     return df
 
 clip_path = 'C:/Users/Michael/Documents/nba_movement_tracking/data/clips/test_clip.mp4'
-output_path = 'C:/Users/Michael/Documents/nba_movement_tracking/data/clips/test_clip_transformed.mp4'
+output_path = 'C:/Users/Michael/Documents/nba_movement_tracking/data/clips/test_clip_transformedNEW1.mp4'
 homography_path = "models/homography_frame1.npy"
 
 model = YOLO('runs/detect/models/player_detector5/weights/best.pt')
@@ -97,14 +98,30 @@ def pixel_to_court(px, py, H):
     transformed = cv2.perspectiveTransform(pt, H)
     return float(transformed[0][0][0]), float(transformed[0][0][1])
 
+print(f"[debug] loaded YOLO from {getattr(model, 'ckpt_path', '?')}")
+print(f"[debug] opening clip: {clip_path}")
 cap = cv2.VideoCapture(clip_path)
+if not cap.isOpened():
+    raise RuntimeError(f"VideoCapture failed to open: {clip_path}")
 total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 fps = cap.get(cv2.CAP_PROP_FPS)
 width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
 height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+print(f"[debug] clip: {width}x{height} @ {fps}fps  total_frames={total_frames}")
+
+# Make sure the output directory exists before VideoWriter tries to use it
+from pathlib import Path as _Path
+_Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+_Path("data/parquet").mkdir(parents=True, exist_ok=True)
 
 fourcc = cv2.VideoWriter_fourcc(*"mp4v")
 writer = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+if not writer.isOpened():
+    raise RuntimeError(
+        f"VideoWriter failed to open: {output_path} "
+        f"(check codec availability or that the parent directory exists)"
+    )
+print(f"[debug] writer ok: {output_path}")
 
 frame_idx = 0
 all_records = []
@@ -191,7 +208,7 @@ df = df[["game_id", "clip_id", "frame", "fps", "track_id",
          "pixel_x", "pixel_y", "court_x", "court_y", "confidence", "on_court"]]
 
 # save to parquet
-parquet_path = "data/parquet/test_clip_trackingNEW.parquet"
+parquet_path = "data/parquet/test_clip_trackingNEW1.parquet"
 df.to_parquet(parquet_path, index=False)
 
 print("Done")
