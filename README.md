@@ -115,7 +115,14 @@ python src/visualize_court.py --annotated data/clips/test_clip_transformedNEW1.m
 ## What's next
 
 - Clean the scripts up into an installable Python package with one CLI, a config file for each venue (NBA broadcast vs a college gym with a fixed camera), and tests.
+- Switch the tracking over to the final detector model. It's still running on a checkpoint from the hyperparameter search.
 - Keep chipping away at ID switching: better matching while the camera moves, stronger identity signals, and stitching track fragments back together after the fact.
+- Stop tracking the refs as players. Right now they get IDs like everyone else, and in traffic they end up stealing IDs from players.
+- Add a location check to the jersey number merging so it can't glue two different players together again.
+- Label the ground truth for a few clips so I can score the trackers with real metrics like HOTA and IDF1 instead of rough comparisons.
+- Check how accurate my court positions actually are. The public SportVU data from 2015-16 has real player positions, and the NBA's play by play video lets me grab broadcast clips of those same games, so I can measure how many feet off I am.
+- Run everything on Western Washington games from a fixed camera, which should be a lot easier than a broadcast that's always panning and zooming.
+- Start using the data for actual analysis, like heatmaps of where each player spends their time and how well a team keeps its spacing.
 
 ## About the footage
 
