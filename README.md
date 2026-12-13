@@ -15,7 +15,7 @@ This is an active research codebase, not a finished tool. Results below come fro
 
 | Stage | Status | Notes |
 |---|---|---|
-| Player detection | Working | YOLO26n fine-tuned on labeled broadcast frames. Validation: precision 0.970, recall 0.968, mAP50 0.985, mAP50-95 0.763 |
+| Player detection | Working | YOLO26n fine-tuned on labeled broadcast frames after a 30-iteration hyperparameter search. Final model validation: precision 0.970, recall 0.968, mAP50 0.985, mAP50-95 0.763. The tracking results below still use the best checkpoint from the search; switching to the final model is pending |
 | Court calibration | Working (one reference frame) | Click court landmarks once, fit a homography, map each player's foot point to court feet |
 | Camera motion | In progress | Per-frame ORB feature warp back to the reference frame, so pans and zooms don't move stationary players on the map |
 | Multi-object tracking | **Main open problem** | Best tracker produces 34 unique IDs on a clip with roughly 12 people on screen |
