@@ -11,6 +11,9 @@ runs/
 *.mp4
 *.avi
 
+# model weights (Ultralytics drops yolo26n.pt in the repo root for its AMP check)
+*.pt
+
 # private planning docs
 PHASE_2A_RUN.md
 PROJECT_PLAN.md
