@@ -116,3 +116,15 @@ round the boxes start closer to right and reviewing goes faster:
 ```
 python scripts/prelabel_players.py --weights runs/detect/wwu/players/weights/best.pt
 ```
+
+## 8. Make a clip with court positions
+
+Once both models are trained, this runs them together on a stretch of film:
+
+```
+python scripts/game_clip.py --video "<path to Segment 3.mp4>" --start 60 --seconds 60
+```
+
+It writes a video to `data/game_clips/` with boxes, tracker IDs and a court
+diagram next to the film, and a parquet to `data/positions/` with every
+person's spot on the floor in feet for every frame.
