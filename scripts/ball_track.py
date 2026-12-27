@@ -10,6 +10,7 @@ Run game_clip.py on the stretch first. Then:
    says how high and how far to the side the ball would be if it was at their
    depth. The whole clip is solved together again (Viterbi, a hidden Markov
    model), so the ball has to stay with someone to count as theirs.
+   It also remembers which team had it, and needs more proof for a turnover than a pass.
 4. Events. Stretches in the air become passes, turnovers and shots. A shot is one
    where the ball gets to the rim, checked by fitting a 3D arc with gravity:
    the ball has to go above the rim and come down to it.
@@ -50,11 +51,18 @@ RESTART_COST = 14.0     # giving up on the path and starting somewhere else
 
 AIR_COST = 1.2          # per frame, being near nobody
 CHANGE_COST = 6.0       # the ball changing hands, or leaving them
+TURNOVER_COST = 10.0    # extra when the other team ends up with it. Free once the ball gets to the rim
 HIDDEN_WEIGHT = 0.15    # a filled in ball spot is only a hint about who has it
 DEAD_S = 1.0            # a ref has to have it this long, otherwise it just went past them
 MIN_HOLD_S = 0.2        # shorter than this isn't a possession, the ball went past them
 RIM_FT = 2.0            # how close the ball has to look to the rim to be a shot
 SHOT_PEAK_FT = 10.8     # and how high its arc has to go
+LONG_FT = 12.0          # past this distance the shot limits loosen in step with the distance
+RELEASE_S = 0.4         # the ball can leave the hands this long after the model says it did
+CLOSE_FT = 6.0          # this close to the basket, getting it to the rim is enough to call it a shot
+LOB_S = 0.3             # a teammate has it this soon after it gets to the rim: a lob, not a rebound
+UNSURE_S = 3.0          # losing it and getting it back this fast means the model lost track
+AFTER_SHOT_S = 4.0      # a change of team this soon after the ball was at the rim isn't a turnover
 GRAVITY = 32.2          # ft/s^2
 OUT_FT = 0.5            # a holder this far past a line is throwing it in
 REF = -1                # holder code for a ref: the ball is dead
@@ -163,45 +171,59 @@ def ref_spots(pos: pd.DataFrame, boxes: pd.DataFrame) -> pd.DataFrame:
 
 
 def find_holder(ball: pd.DataFrame, tracks: pd.DataFrame, refs: pd.DataFrame, cam: np.ndarray, fps: float) -> np.ndarray:
-    """Player number holding the ball in each frame, 0 when it's in the air or unknown, REF for a ref."""
-    ids = np.r_[REF, sorted(tracks["player"].unique())]
-    ref_by = dict(tuple(refs.groupby("frame")))
-    col = {p: i + 1 for i, p in enumerate(ids)}
-    n = len(ball)
-    cost = np.full((n, len(ids) + 1), 12.0)
-    cost[:, 0] = AIR_COST
-    by = dict(tuple(tracks.groupby("frame")))
+    """Player number holding the ball in each frame, 0 when it's in the air or unknown, REF for a ref.
+
+    There are two "in the air" states, one per team that touched it last. That's how the model
+    remembers whose ball it is, so a defender who only steps in front of the handler doesn't get
+    credit: that would take two turnovers in a row. Once the ball gets to the rim it's anybody's."""
+    ids = np.array(sorted(tracks["player"].unique()))
+    names = tracks.groupby("player")["team"].first()
+    side = np.array([0 if names[p] == "light" else 1 for p in ids])
+    col = {p: i + 3 for i, p in enumerate(ids)}
+    n, m = len(ball), len(ids) + 3                            # air (light), air (dark), ref, then players
+    cost = np.full((n, m), 12.0)
+    cost[:, :2] = AIR_COST
+    by, ref_by = dict(tuple(tracks.groupby("frame"))), dict(tuple(refs.groupby("frame")))
     d = ball[["dx", "dy", "dz"]].to_numpy()
     for k, f in enumerate(ball["frame"]):
         g = by.get(f)
         if np.isnan(d[k, 0]):
             cost[k] = 0.0                                     # no idea where the ball is: nothing changes
-        elif g is not None:
+            continue
+        if g is not None:
             cost[k, [col[p] for p in g["player"]]] = hold_cost(cam, d[k], g[["x", "y"]].to_numpy())
-        if f in ref_by and not np.isnan(d[k, 0]):
-            cost[k, 1] = hold_cost(cam, d[k], ref_by[f][["x", "y"]].to_numpy()).min()
+        if f in ref_by:
+            cost[k, 2] = hold_cost(cam, d[k], ref_by[f][["x", "y"]].to_numpy()).min()
     cost *= np.where(ball["seen"], 1.0, HIDDEN_WEIGHT)[:, None] * 30 / fps
-    total, back = cost[0].copy(), np.zeros((n, len(ids) + 1), int)
+
+    # move[i, j] is what it costs to go from state i to state j
+    half = CHANGE_COST / 2
+    other = side[:, None] != side[None]
+    move = np.zeros((m, m))
+    move[:2, :2] = TURNOVER_COST * (1 - np.eye(2))
+    move[:2, 2] = move[2, :2] = half
+    move[2, 3:] = move[3:, 2] = CHANGE_COST + 1.0
+    for t in (0, 1):
+        move[t, 3:] = half + TURNOVER_COST * (side != t)
+        move[3:, t] = half + TURNOVER_COST * (side != t)
+    move[3:, 3:] = CHANGE_COST + 1.0 + TURNOVER_COST * other
+    move[np.arange(m), np.arange(m)] = 0.0
+    at_rim = move.copy()
+    at_rim[:2, :2] = 0.0
+    near = np.nan_to_num(rim_gap(cam, d), nan=99.0).min(1) < RIM_FT
     shot = ball["shot"].ffill().bfill().to_numpy()
+
+    total, back = cost[0].copy(), np.zeros((n, m), int)
     for k in range(1, n):
-        change = 0.0 if shot[k] != shot[k - 1] else CHANGE_COST / 2
-        air = total[0]
-        leave = total[1:].min() + change                      # out of somebody's hands
-        new = np.minimum(total, air + change)                 # stay, or catch it out of the air
-        back[k] = np.where(total <= air + change, np.arange(len(total)), 0)
-        if leave < air:
-            new[0], back[k, 0] = leave, 1 + int(total[1:].argmin())
-        else:
-            new[0], back[k, 0] = air, 0
-        swap = total[1:].min() + 2 * change + 1.0             # straight from one player to another
-        m = new > swap
-        back[k, m], new[m] = 1 + int(total[1:].argmin()), swap
-        total = new + cost[k]
+        step = np.zeros((m, m)) if shot[k] != shot[k - 1] else at_rim if near[k] else move
+        through = total[:, None] + step
+        back[k] = through.argmin(0)
+        total = through.min(0) + cost[k]
     state = np.zeros(n, int)
     state[-1] = int(total.argmin())
     for k in range(n - 1, 0, -1):
         state[k - 1] = back[k, state[k]]
-    return np.r_[0, ids][state]
+    return np.r_[0, 0, REF, ids][state]
 
 
 def _runs(v: np.ndarray) -> list[tuple[int, int, int]]:
@@ -249,15 +271,24 @@ def find_shot(cam: np.ndarray, d: np.ndarray, seen: np.ndarray, gap: np.ndarray,
     the rim, which rim, and how high it went."""
     best = None
     for k in np.flatnonzero(gap.min(1) < RIM_FT):
-        use = np.arange(1, k + 1)
-        use = use[seen[use]]
-        if k > 2.5 * fps or len(use) < 5:
-            continue
         rim = int(gap[k].argmin())
-        f = fit_shot(cam, d[use], use / fps, start, rim, k / fps)
+        # one camera is worse at judging depth on a long flight, so a three gets more slack than a layup
+        slack = max(1.0, np.hypot(*(start - RIMS[rim, :2])) / LONG_FT)
+        f = None
+        for let_go in range(0, int(RELEASE_S * fps) + 1, max(int(0.1 * fps), 1)):
+            # a shooter's hands carry the ball up for a moment before gravity takes over
+            use = np.arange(let_go + 1, k + 1)
+            use = use[seen[use]]
+            if k <= 2.5 * fps and len(use) >= 5:
+                f = fit_shot(cam, d[use], (use - let_go) / fps, start, rim, (k - let_go) / fps)
+                if f["view"] < 0.15 and f["start"] < 3 * slack and f["rim"] < RIM_FT * slack:
+                    break                                     # the earliest release that explains the flight
+        if f is None:
+            continue
         # it has to come down into the rim, so it has to go above it first. Passes that cross
         # in front of the rim don't
-        if f["view"] < 0.3 and f["rim"] < RIM_FT and f["start"] < 3 and f["down"] > 4 and f["peak"] > SHOT_PEAK_FT:
+        if (f["view"] < 0.3 and f["rim"] < RIM_FT * slack and f["start"] < 3 * slack
+                and f["down"] > 4 and f["peak"] > SHOT_PEAK_FT):
             if best is None or f["rim"] < best[0]:
                 best = (f["rim"], k, rim, f["peak"])
     return best[1:] if best else None
@@ -289,6 +320,22 @@ def find_events(ball: pd.DataFrame, holder: np.ndarray, tracks: pd.DataFrame, ca
         else:
             holds.append([a, b, p])
 
+    # the other team has it for a moment and then it's back: far more likely that the handler was
+    # hidden or missing a box than two turnovers in a row
+    i = 1
+    while i < len(holds) - 1:
+        before, p = holds[i - 1][2], holds[i][2]
+        j = i
+        while j < len(holds) and holds[j][2] > 0 and p > 0 and team[holds[j][2]] == team[p]:
+            j += 1
+        if (before > 0 and p > 0 and i < j < len(holds) and holds[j][2] > 0 and team[before] != team[p]
+                and holds[j][0] - holds[i - 1][1] < UNSURE_S * fps and gap[holds[i - 1][1]:holds[j][0]].min() > RIM_FT):
+            for a, b, _ in holds[i:j]:
+                holder[a:b] = 0
+            del holds[i:j]
+        else:
+            i += 1
+
     def where(p: int, k: int) -> tuple[float, float]:
         s = spot.loc[p]
         return tuple(float(v) for v in s.iloc[np.abs(s.index.to_numpy() - frames[k]).argmin()].round(1))
@@ -311,7 +358,7 @@ def find_events(ball: pd.DataFrame, holder: np.ndarray, tracks: pd.DataFrame, ca
         x, y = where(p, b - 1)
         outside = out_of_bounds(x, y)
         near, inside = gap[b - 1:c], gap[a:b].copy()
-        if rows and len(rows) > 1 and rows[-2]["event"] == "shot":
+        if rows and len(rows) > 1 and rows[-2]["event"] in ("shot", "after a shot"):
             # a rebound starts at the rim. It's only a new shot if they bring it back up
             left = np.flatnonzero(inside.min(1) > 2 * RIM_FT)
             inside[:left[0] if len(left) else len(inside)] = 99.0
@@ -319,16 +366,29 @@ def find_events(ball: pd.DataFrame, holder: np.ndarray, tracks: pd.DataFrame, ca
         if not outside and inside.min() < RIM_FT:
             k = int(inside.min(1).argmin())
             rim = int(inside[k].argmin())
-            if np.hypot(*(np.array(where(p, a + k)) - RIMS[rim, :2])) < 6:
+            if np.hypot(*(np.array(where(p, a + k)) - RIMS[rim, :2])) < CLOSE_FT:
                 rows.append(shot(p, a + k, a + k, rim, kind="at the rim"))
                 continue
         got = None if outside else find_shot(cam, d[b - 1:c], seen[b - 1:c], near, np.array([x, y]), fps)
+        # a lob looks just like a shot until a teammate has it in their hands at the rim
+        if got and q > 0 and q != p and team[q] == team[p] and c - (b - 1 + got[0]) < LOB_S * fps:
+            if gap[c:e].min() < RIM_FT and np.hypot(*(np.array(where(q, c)) - RIMS[got[1], :2])) < CLOSE_FT:
+                got = None
         if got:
             k, rim, high = got
             rows.append(shot(p, b - 1, b - 1 + k, rim, kind="shot", peak_ft=round(high, 1)))
             continue
+        # let go right under the basket and up to the rim: too short a flight to fit an arc to
+        if not outside and near[:int(0.7 * fps)].min(initial=99.0) < RIM_FT and inside.max() < 99.0:
+            k = int(near[:int(0.7 * fps)].min(1).argmin())
+            rim = int(near[k].argmin())
+            if np.hypot(x - RIMS[rim, 0], y - RIMS[rim, 1]) < CLOSE_FT and not (q > 0 and team[q] == team[p] and c - b < k + 2):
+                rows.append(shot(p, b - 1, b - 1 + k, rim, kind="at the rim"))
+                continue
         if q > 0 and q != p:
-            kind = "pass" if team[p] == team[q] else "turnover"
+            kind = "pass" if team[p] == team[q] else "turnover"        # a pass can cover an unsure stretch
+            if kind == "turnover" and gap[max(c - int(AFTER_SHOT_S * fps), 0):b if outside else c].min(initial=99.0) < RIM_FT:
+                kind = "after a shot"                          # a rebound or a made basket, not a turnover
             rows.append(dict(event=kind, start=frames[b - 1] / fps, end=frames[min(c, len(frames) - 1)] / fps,
                              player=p, team=team[p], to_player=q, x=x, y=y))
     return pd.DataFrame(rows), holder

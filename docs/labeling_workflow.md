@@ -202,5 +202,11 @@ video: a red circle on the film and a red ring around the handler on the court.
 If you rerun `game_clip.py` without `--reuse`, player numbers can change, so run
 `ball_track.py` again too.
 
-Turnovers are the least reliable part right now. A quick wrong guess about who
-has the ball in a crowd looks like two turnovers in a row.
+It keeps track of which team had the ball, so a defender standing next to the
+handler doesn't count as a steal. If the other team seems to have it for under
+three seconds and then it's back, that gets skipped too. That means a real quick
+steal and steal back will get missed. A change of team right after a shot is
+listed as `after a shot`, not a turnover.
+
+It doesn't know makes from misses, and a ball knocked out of bounds isn't its own
+event yet.
