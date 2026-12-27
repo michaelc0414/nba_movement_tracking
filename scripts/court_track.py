@@ -153,6 +153,16 @@ def smooth_court(cam: np.ndarray, court: np.ndarray, xy: np.ndarray, conf: np.nd
     return H, ok, agree
 
 
+def calibration_table(track) -> pd.DataFrame:
+    """One row per frame from court_check.track_video, the layout described at the top."""
+    frames = track.first_frame + np.arange(len(track.ok))
+    df = pd.DataFrame({"frame": frames, "time_s": frames / track.fps, "shot": track.shots,
+                       "ok": track.ok, "points": track.agree.sum(1)})
+    for i in range(9):
+        df[f"h{i // 3}{i % 3}"] = track.H[:, i // 3, i % 3]
+    return df
+
+
 def main(argv: list[str]) -> int:
     # court_check imports this file for the smoothing, so load it only when run as a script
     from court_check import DEFAULT_WEIGHTS, game_and_segment, track_video
@@ -173,12 +183,8 @@ def main(argv: list[str]) -> int:
     track = track_video(YOLO(args.weights), args.video, args.start, args.seconds, args.imgsz, args.kpt_conf)
     if track is None:
         return 2
-    n = len(track.ok)
-    frames = track.first_frame + np.arange(n)
-    df = pd.DataFrame({"frame": frames, "time_s": frames / track.fps, "shot": track.shots,
-                       "ok": track.ok, "points": track.agree.sum(1)})
-    for i in range(9):
-        df[f"h{i // 3}{i % 3}"] = track.H[:, i // 3, i % 3]
+    df = calibration_table(track)
+    n, frames = len(df), df["frame"].to_numpy()
     out = args.out
     if out is None:
         game, seg = game_and_segment(args.video)

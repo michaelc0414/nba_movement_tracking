@@ -1,7 +1,9 @@
-"""Turn the labeled frames into YOLO training sets for players and court keypoints.
+"""Turn the labeled frames into YOLO training sets for players, court keypoints, and the ball.
 
 Only frames you've finished are used: players = marked reviewed in
-label_players.py, court = marked done in label_court.py with 4 or more points.
+label_players.py, court = marked done in label_court.py with 4 or more points,
+ball = answered in label_ball.py. Frames where the ball isn't visible stay in
+with no box, so the model learns what isn't a ball.
 
 Train and val are split by whole segments, so near identical frames from the
 same few minutes of a game never end up on both sides. Every game puts about
@@ -12,6 +14,7 @@ it has never seen.
 Output (rebuilt from scratch every run):
     data/labeling/datasets/players/{train,val}/{images,labels} + data.yaml
     data/labeling/datasets/court/{train,val}/{images,labels} + data.yaml
+    data/labeling/datasets/ball/{train,val}/{images,labels} + data.yaml
 
 Usage:
     python scripts/build_datasets.py
@@ -103,6 +106,8 @@ def court_line(points: dict[str, list[float]], w: int, h: int) -> str:
 def build_players(root: Path, frames: dict[str, dict], val_segments: set[tuple[str, str]]) -> None:
     reviewed_path = root / "players" / "reviewed.txt"
     reviewed = set(reviewed_path.read_text().split()) if reviewed_path.exists() else set()
+    skipped_path = root / "players" / "skipped.txt"
+    reviewed -= set(skipped_path.read_text().split()) if skipped_path.exists() else set()
     out = root / "datasets" / "players"
     fresh_dir(out)
     counts: dict[str, Counter] = defaultdict(Counter)
@@ -149,6 +154,31 @@ def build_court(root: Path, frames: dict[str, dict], val_segments: set[tuple[str
         print("          one split is empty: label frames from more segments, or lower --val-frac")
 
 
+def build_ball(root: Path, frames: dict[str, dict], val_segments: set[tuple[str, str]]) -> None:
+    path = root / "ball" / "labels.json"
+    if not path.exists():
+        print("[ball]    nothing marked yet, see label_ball.py")
+        return
+    out = root / "datasets" / "ball"
+    fresh_dir(out)
+    counts: dict[str, Counter] = defaultdict(Counter)
+    for stem, box in sorted(json.loads(path.read_text()).items()):
+        if stem not in frames:
+            continue
+        row = frames[stem]
+        split, w, h = split_of(row, val_segments), int(row["width"]), int(row["height"])
+        shutil.copy2(root / "images" / f"{stem}.jpg", out / split / "images" / f"{stem}.jpg")
+        line = ""
+        if box:
+            x1, y1, x2, y2 = box
+            line = f"0 {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} {(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}\n"
+        (out / split / "labels" / f"{stem}.txt").write_text(line)
+        counts[row["game_id"]][split] += 1
+    (out / "data.yaml").write_text(
+        f"path: {out.resolve().as_posix()}\ntrain: train/images\nval: val/images\n\nnc: 1\nnames: ['ball']\n")
+    show_counts("ball", counts, out / "data.yaml")
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if not (args.root / "frames.csv").exists():
@@ -158,6 +188,7 @@ def main(argv: list[str]) -> int:
     val_segments = pick_val_segments(frames, args)
     build_players(args.root, frames, val_segments)
     build_court(args.root, frames, val_segments)
+    build_ball(args.root, frames, val_segments)
     return 0
 
 

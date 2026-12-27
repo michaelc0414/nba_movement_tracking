@@ -36,7 +36,7 @@ from court_camera import camera_from_labels, fit_camera, fit_pose, game_of  # no
 from court_track import find_cuts, smooth_court, thumbnail  # noqa: E402
 from ncaa_court import KEYPOINT_NAMES, KEYPOINT_XY, court_lines  # noqa: E402
 
-DEFAULT_WEIGHTS = "runs/pose/wwu/court_v3/weights/best.pt"
+DEFAULT_WEIGHTS = "runs/pose/wwu/court_v4/weights/best.pt"
 VAL_DIR = Path("data/labeling/datasets/court/val")
 LABEL_DIR = Path("data/labeling/court/labels")
 COURT_XY = np.array([KEYPOINT_XY[n] for n in KEYPOINT_NAMES], dtype=np.float64)

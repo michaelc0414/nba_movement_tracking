@@ -8,6 +8,8 @@ Labeling rules:
     player   anyone playing in the game on the court, including in bounds passers
     referee  the officials on the floor
     no box   bench, coaches, cheerleaders, fans, camera crew, scorers table
+    skip     dead ball frames like timeout huddles, where it's unclear who counts
+             as on the court (press s). Skipped frames stay out of training.
 
 Mouse:
     left drag on empty space   draw a new box (uses the current class)
@@ -22,8 +24,9 @@ Keys:
     u            undo
     h            hide or show boxes
     n or right   save, mark reviewed, next frame
+    s            skip this frame (keep it out of training), next frame
     p or left    save, previous frame
-    j            jump to the first frame not reviewed yet
+    j            jump to the first frame not reviewed or skipped yet
     q            save and quit
 
 Use the magnifier in the toolbar to zoom in on small players; click it again
@@ -93,6 +96,9 @@ class PlayerLabeler:
         self.reviewed_path = root / "players" / "reviewed.txt"
         self.reviewed: set[str] = (set(self.reviewed_path.read_text().split())
                                    if self.reviewed_path.exists() else set())
+        self.skipped_path = root / "players" / "skipped.txt"
+        self.skipped: set[str] = (set(self.skipped_path.read_text().split())
+                                  if self.skipped_path.exists() else set())
         self.cls = 0
         self.show_boxes = True
         self.drag: dict | None = None
@@ -102,7 +108,7 @@ class PlayerLabeler:
         self.ax = self.fig.add_axes((0.0, 0.04, 1.0, 0.91))
         self.ax.set_axis_off()
         self.fig.text(0.005, 0.008, "drag: new/move/resize   right click: delete   1/2: player/ref   "
-                      "c: switch class   u: undo   h: hide   n: next   p: back   j: first unreviewed   q: quit",
+                      "c: switch class   u: undo   h: hide   n: next   s: skip   p: back   j: first unreviewed   q: quit",
                       fontsize=8, color="#444")
         self.img_artist = None
 
@@ -126,7 +132,7 @@ class PlayerLabeler:
 
     def _first_unreviewed(self) -> int:
         for i, p in enumerate(self.images):
-            if p.stem not in self.reviewed:
+            if p.stem not in self.reviewed and p.stem not in self.skipped:
                 return i
         return len(self.images) - 1
 
@@ -152,10 +158,16 @@ class PlayerLabeler:
         stem = self.images[self.idx].stem
         write_yolo(self.label_dir / f"{stem}.txt", self.boxes, self.w, self.h)
         self.reviewed_path.write_text("\n".join(sorted(self.reviewed)) + "\n")
+        self.skipped_path.write_text("\n".join(sorted(self.skipped)) + "\n")
 
-    def _go(self, step: int, mark: bool) -> None:
+    def _go(self, step: int, mark: bool, skip: bool = False) -> None:
+        stem = self.images[self.idx].stem
         if mark:
-            self.reviewed.add(self.images[self.idx].stem)
+            self.reviewed.add(stem)
+            self.skipped.discard(stem)
+        if skip:
+            self.skipped.add(stem)
+            self.reviewed.discard(stem)
         self._save()
         new = self.idx + step
         if new >= len(self.images):
@@ -291,6 +303,9 @@ class PlayerLabeler:
         elif k in ("n", "right"):
             self._go(+1, mark=True)
             return
+        elif k == "s":
+            self._go(+1, mark=False, skip=True)
+            return
         elif k in ("p", "left"):
             self._go(-1, mark=False)
             return
@@ -324,11 +339,13 @@ class PlayerLabeler:
                     self.ax.text(min(x1, x2), min(y1, y2) - 2, "ref", color=color, fontsize=7)
         stem = self.images[self.idx].stem
         n_ref = sum(1 for b in self.boxes if int(b[0]) == 1)
-        done = "REVIEWED" if stem in self.reviewed else "not reviewed"
+        done = ("REVIEWED" if stem in self.reviewed
+                else "SKIPPED" if stem in self.skipped else "not reviewed")
         self.ax.set_title(
             f"{self.idx + 1}/{len(self.images)}  {stem}  [{done}]   "
             f"players {len(self.boxes) - n_ref}, refs {n_ref}   |   new boxes: {CLASS_NAMES[self.cls]}   "
-            f"|   reviewed {len(self.reviewed)}/{len(self.images)}", fontsize=10)
+            f"|   reviewed {len(self.reviewed)}, skipped {len(self.skipped)} of {len(self.images)}",
+            fontsize=10)
         self.fig.canvas.draw_idle()
 
 

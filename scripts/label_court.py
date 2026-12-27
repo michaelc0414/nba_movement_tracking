@@ -11,7 +11,9 @@ accept all of them, then drag any that are a little off.
 
 Once a game has 8 finished frames (or prelabel_court.py has run on it), the
 tool knows where its camera sits and uses that, so the court stays accurate even with no midcourt points in view.
-The title says "camera known" when that's on.
+The title says "camera known" when that's on. If you've placed 6 or more points
+and the saved camera clearly doesn't fit them, the tool drops it for that frame
+and says "camera ignored" instead.
 
 Frames from prelabel_court.py open with the model's points already placed and
 say CHECK MODEL POINTS. Fix any that are off, then press n.
@@ -67,6 +69,11 @@ DIAGRAM_PICK_FT = 5.0
 # Flag a point whose reprojection error is above this. Good clicks land within
 # about 5 px of the fit; a wrong landmark is usually off by 20 px or more.
 WARN_ERR_PX = 10.0
+# With this many points the clicks alone pin down the court. If the saved camera
+# position then fits them clearly worse than a free fit, the camera is the thing
+# that's wrong (prelabel_court.py can save a bad one where the model struggles).
+FREE_FIT_POINTS = 6
+CAMERA_WORSE_PX = 6.0
 
 for _key in list(matplotlib.rcParams):
     if _key.startswith("keymap."):
@@ -212,12 +219,18 @@ class CourtLabeler:
         free = fit_homography(self.points)
         self.mirrored = free is not None and is_mirrored(free, np.array([KEYPOINT_XY[n] for n in self.points]))
         self.H = free
+        self.cam_ignored = False
         if self.cam is not None and free is not None and not self.mirrored:
             names = list(self.points)
-            pose = fit_pose(self.cam, np.array([KEYPOINT_XY[n] for n in names]),
-                            np.array([self.points[n] for n in names], float), self.w, self.h)
+            court = np.array([KEYPOINT_XY[n] for n in names])
+            px = np.array([self.points[n] for n in names], float)
+            pose = fit_pose(self.cam, court, px, self.w, self.h)
             if pose is not None:
-                self.H = pose[0]
+                free_err = np.hypot(*(project(free, court) - px).T).mean()
+                if len(names) >= FREE_FIT_POINTS and pose[1].mean() > free_err + CAMERA_WORSE_PX:
+                    self.cam_ignored = True
+                else:
+                    self.H = pose[0]
         self.errors: dict[str, float] = {}
         self.ghosts: dict[str, tuple[float, float]] = {}
         if self.H is None:
@@ -412,6 +425,8 @@ class CourtLabeler:
                 err += f", check point {KEYPOINT_NAMES.index(worst)} ({worst})"
         if self.mirrored:
             err = "   WRONG BASKET? left and right names look swapped"
+        elif self.cam is not None and getattr(self, "cam_ignored", False):
+            err += "   camera ignored (doesn't fit your points)"
         elif self.cam is not None:
             err += "   camera known"
         state = {"done": "DONE", "no_court": "NO COURT"}.get(

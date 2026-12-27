@@ -8,7 +8,7 @@ Classes match the existing detector: 0 = player, 1 = referee.
 
 Usage:
     python scripts/prelabel_players.py
-    python scripts/prelabel_players.py --weights runs/detect/wwu/players/weights/best.pt --redo
+    python scripts/prelabel_players.py --weights runs/detect/wwu/players_v2/weights/last.pt --redo
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 from ultralytics import YOLO
 
-DEFAULT_WEIGHTS = Path("runs/detect/models/player_detector5/weights/best.pt")
+DEFAULT_WEIGHTS = Path("runs/detect/wwu/players_v2/weights/last.pt")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

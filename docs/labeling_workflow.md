@@ -47,6 +47,10 @@ Rules: box everyone playing on the court as `player`, the officials as
 Right click deletes a box, dragging empty space draws one, `2` switches to
 referee, `n` saves and moves on. Full key list is at the top of the script.
 
+Dead ball frames like timeout huddles, where it's unclear who counts as on the
+court, get `s` for skip. Skipped frames stay out of training. Don't just delete
+all the boxes on those, because that teaches the model the players aren't there.
+
 ## 5. Click court landmarks
 
 ```
@@ -110,12 +114,28 @@ That writes a parquet to `data/calibration/`.
 
 ## 7. Next round
 
-Point the prelabel step at the new detector and repeat with new games. Each
-round the boxes start closer to right and reviewing goes faster:
+Instead of random frames, pick the ones the models get wrong. This scans every
+downloaded game with both models and keeps the frames with unsure boxes, two
+boxes on one player, bench or fans counted on the floor, and court landmarks
+that are missing or don't fit. A few random frames go in too. Games in a gym
+with no court labels yet get more frames:
 
 ```
-python scripts/prelabel_players.py --weights runs/detect/wwu/players/weights/best.pt
+python scripts/pick_hard_frames.py
 ```
+
+`data/labeling/hard_frames.csv` says why each frame was picked. Then prelabel
+the new frames with the newest models and fix them like before:
+
+```
+python scripts/prelabel_players.py
+python scripts/prelabel_court.py
+python scripts/label_players.py
+python scripts/label_court.py
+```
+
+Both labelers jump to the first frame you haven't finished. Each round the
+starting boxes and points are closer to right, so reviewing goes faster.
 
 ## 8. Make a clip with court positions
 
@@ -125,6 +145,62 @@ Once both models are trained, this runs them together on a stretch of film:
 python scripts/game_clip.py --video "<path to Segment 3.mp4>" --start 60 --seconds 60
 ```
 
-It writes a video to `data/game_clips/` with boxes, tracker IDs and a court
-diagram next to the film, and a parquet to `data/positions/` with every
-person's spot on the floor in feet for every frame.
+It writes a video to `data/game_clips/` with boxes colored by team and a court
+diagram next to the film. It also writes two parquets to `data/positions/`:
+the raw boxes, and `<name>_players.parquet` with each player's smoothed spot on
+the floor in feet, speed and team for every frame. That second one is the one
+to analyze. Teams come from a small network that tells
+white jerseys, other jerseys and refs apart (`scripts/team_model.py`), and Western is assumed to be in
+light at home and dark on the road. Add `--western light` or `--western dark`
+if that's wrong. Add `--reuse` to redraw from saved data without running the
+models again.
+
+To redo teams and smoothing on saved data:
+
+```
+python scripts/player_tracks.py data/positions/<name>.parquet --western dark
+```
+
+## 9. Mark the ball
+
+```
+python scripts/label_ball.py
+```
+
+Drag one box around the ball and it saves and jumps to the next frame. Press
+`x` if you can't see the ball. Those answers matter too, because they teach the
+model not to call every round thing a ball. It only shows frames whose players
+you already reviewed, and it mixes the games, so stopping partway is fine.
+
+## 10. Score the tracking
+
+Run `game_clip.py` on a stretch first, then tag who's who in 25 seconds of it:
+
+```
+python scripts/label_ids.py g3708160_s03_t60-120 --video "<path to Segment 3.mp4>"
+python scripts/label_ids.py g3708160_s03_t60-120 --score
+```
+
+The score says how many players were found, how often the team was right, how
+many times someone's number switched, and IDF1. IDF1 is 1 when every player
+keeps one number the whole way.
+
+## 11. Follow the ball
+
+Make a clip with `game_clip.py` first (section 8), then:
+
+```
+python scripts/ball_track.py g3708160_s03_t60-120 --video "<path to Segment 3.mp4>"
+```
+
+This finds the ball, picks the path that makes sense across the whole clip, and
+works out who has it. It writes `<name>_ball.parquet` (one row per frame) and
+`<name>_events.csv` (possessions, passes, turnovers and shots) to
+`data/positions`. Run `game_clip.py` again with `--reuse` to see the ball in the
+video: a red circle on the film and a red ring around the handler on the court.
+
+If you rerun `game_clip.py` without `--reuse`, player numbers can change, so run
+`ball_track.py` again too.
+
+Turnovers are the least reliable part right now. A quick wrong guess about who
+has the ball in a crowd looks like two turnovers in a row.

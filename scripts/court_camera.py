@@ -5,6 +5,10 @@ know that spot, a frame has 4 unknowns (pan, tilt, roll, zoom) instead of the 8
 in a free homography. That keeps the court in the right place even when only
 one basket is in view.
 
+The crew sets up in the same spot every game in a gym, so games listed together
+in data/labeling/court/gyms.json share one camera position, worked out from the
+finished frames of all of them. Games not in that file stand alone.
+
 Run it to check your court labels. It finds each game's camera from the frames
 you've marked done, then lists points that don't fit and frames that look like
 they're labeled with the wrong basket's names.
@@ -166,9 +170,21 @@ def done_labels(label_dir: Path, game: str | None = None, skip: set[str] = froze
     return out
 
 
+def same_gym(label_dir: Path, game: str) -> list[str]:
+    """Every game filmed from the same camera spot as this one (gyms.json next to the labels)."""
+    path = label_dir.parent / "gyms.json"
+    if path.exists():
+        for games in json.loads(path.read_text()).values():
+            if game in map(str, games):
+                return [str(g) for g in games]
+    return [game]
+
+
 def camera_from_labels(label_dir: Path, game: str, w: int, h: int,
                        skip: set[str] = frozenset()) -> np.ndarray | None:
-    return fit_camera([to_arrays(p) for p in done_labels(label_dir, game, skip).values()], w, h)
+    frames = [to_arrays(p) for g in same_gym(label_dir, game)
+              for p in done_labels(label_dir, g, skip).values()]
+    return fit_camera(frames, w, h)
 
 
 def main(argv: list[str]) -> int:
