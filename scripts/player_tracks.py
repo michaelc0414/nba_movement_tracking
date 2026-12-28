@@ -39,6 +39,7 @@ from scipy.optimize import linear_sum_assignment
 
 PLAYER = 0
 DUP_FT = 2.0               # two boxes this close on the floor, mostly overlapping, are one player
+REF_RUN_S = 0.7            # an ID has to look like a ref (or stop looking like one) this long to be cut there
 MIN_RUN_S = 0.5            # a jersey change has to last this long to split an ID
 MIN_PLAYER_S = 0.5         # anyone seen for less than this in total is dropped as a false box
 JOIN_GAP_S = 10.0          # longest someone can be out of sight and still get their number back
@@ -107,6 +108,25 @@ def _runs(labels: np.ndarray) -> list[tuple[int, int, int]]:
     return [(s, e, labels[s]) for s, e in zip(starts, ends)]
 
 
+def split_refs(df: pd.DataFrame, looks: pd.Series, fps: float) -> pd.Series:
+    """Tracklet numbers, cut wherever an ID clearly goes from a ref to a player or back. Without
+    this, a ref whose ID later jumps to a player averages out to a player the whole time."""
+    vote = (df["p_ref"] + (df["cls"] != PLAYER)) / 2
+    out, need, new = df["tracklet"].copy(), max(int(REF_RUN_S * fps), 3), 0
+    for t, g in df.groupby("tracklet", sort=False):
+        idx = g.sort_values("frame").index
+        v = vote.loc[idx].where(looks.loc[idx] > 0).rolling(need, center=True, min_periods=1).median()
+        v = v.ffill().bfill().fillna(0).to_numpy()
+        runs = _runs((v > 0.5).astype(int))
+        # only cut when every stretch is long and sure
+        if len(runs) < 2 or any(b - a < need or abs(v[a:b].mean() - 0.5) < 0.25 for a, b, _ in runs):
+            continue
+        for a, b, _ in runs[1:]:
+            new += 1
+            out.loc[idx[a:b]] = -new
+    return out
+
+
 def ref_ids(df: pd.DataFrame, looks: pd.Series) -> set:
     """Tracklets that are refs. Every look votes, the jersey network and the detector equally."""
     vote, k = (df["p_ref"] + (df["cls"] != PLAYER)) / 2, looks + 0.05
@@ -121,6 +141,7 @@ def assign_teams(df: pd.DataFrame, fps: float) -> pd.DataFrame:
     df["tracklet"] = df["shot"].astype(np.int64) * 100_000 + df["track_id"]
     df["vis"] = chest_visible(df)
     df["looks"] = np.clip(df["vis"] * 2 - 1, 0, 1)             # half covered or worse counts for nothing
+    df["tracklet"] = split_refs(df, df["looks"], fps)
     df = df[~df["tracklet"].isin(ref_ids(df, df["looks"]))].reset_index(drop=True)
     w = df["looks"].to_numpy()
     score = (df["p_white"] - df["p_color"]).to_numpy()

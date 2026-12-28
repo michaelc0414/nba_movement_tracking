@@ -8,7 +8,7 @@ Run game_clip.py on the stretch first. Then:
    Distances are measured as directions from the camera, so a pan isn't movement.
 3. Handler. The camera is turned into a 3D one (camera3d.py). For each player that
    says how high and how far to the side the ball would be if it was at their
-   depth. The whole clip is solved together again (Viterbi, a hidden Markov
+   depth. It also has to be in or near their box and not flying past. The whole clip is solved together again (Viterbi, a hidden Markov
    model), so the ball has to stay with someone to count as theirs.
    It also remembers which team had it, and needs more proof for a turnover than a pass.
 4. Events. Stretches in the air become passes, turnovers and shots. A shot is one
@@ -48,13 +48,24 @@ SPOT_FT = 0.6           # wobble in the ball's spot
 MAX_HIDDEN_S = 1.5      # longest the path can go without seeing the ball before it starts over
 HIDE_COST = 0.6         # per 30 fps frame without a spot
 RESTART_COST = 14.0     # giving up on the path and starting somewhere else
+SURE_CONF = 0.5         # a stretch of sightings needs at least one this good
+MEAN_CONF = 0.25        # and this good on average
+MIN_PIECE_S = 0.5       # and if the ball had to jump to get there, it has to last this long
+VERY_SURE = 0.7         # unless one look was this good
+EDGE_PX = 45            # last seen this close to the edge of the picture: it left, don't fill it in
 
 AIR_COST = 1.2          # per frame, being near nobody
 CHANGE_COST = 6.0       # the ball changing hands, or leaving them
 TURNOVER_COST = 10.0    # extra when the other team ends up with it. Free once the ball gets to the rim
+BOX_SLACK = 0.08        # how far outside a player's box the ball can be for free, in body heights
+FLY_FT = 13.0           # ft/s past a player. Faster than this and it's flying by, not theirs
+BODY_FT = 6.3           # to turn body heights into feet
+KEEP_S = 3.0            # out of sight this long and the same player has it after: they never lost it
 HIDDEN_WEIGHT = 0.15    # a filled in ball spot is only a hint about who has it
 DEAD_S = 1.0            # a ref has to have it this long, otherwise it just went past them
 MIN_HOLD_S = 0.2        # shorter than this isn't a possession, the ball went past them
+DUNK_FT = 4.0           # this close to the rim a fast ball can still be in someone's hands
+FALL_S = 0.6            # a "possession" shorter than this where the ball only drops isn't one
 RIM_FT = 2.0            # how close the ball has to look to the rim to be a shot
 SHOT_PEAK_FT = 10.8     # and how high its arc has to go
 LONG_FT = 12.0          # past this distance the shot limits loosen in step with the distance
@@ -126,7 +137,28 @@ def best_path(spots: pd.DataFrame, fps: float) -> pd.DataFrame:
     return s.iloc[keep[::-1]].reset_index(drop=True)
 
 
-def fill_path(path: pd.DataFrame, frames: np.ndarray, fps: float) -> pd.DataFrame:
+def drop_strays(path: pd.DataFrame, fps: float) -> pd.DataFrame:
+    """Throw out stretches of the path that are probably a head or a shoe: never a sure look, or
+    a short stretch the ball couldn't have gotten to and back from."""
+    if not len(path):
+        return path
+    f, v = path["frame"].to_numpy(), path[["dx", "dy", "dz"]].to_numpy()
+    step = np.diff(f)
+    speed = np.maximum(np.linalg.norm(np.diff(v, axis=0), axis=1) * TYPICAL_FT - SPOT_FT, 0) / (step / fps)
+    jump = (speed > MAX_BALL_SPEED) | (step > MAX_HIDDEN_S * fps)
+    piece = np.r_[0, np.cumsum(jump | (step > 5) | ((step > 1) & (speed > BALL_SPEED)))]
+    g = path.groupby(piece)
+    frames = g["frame"].transform("max") - g["frame"].transform("min") + 1
+    # unseen frames count as zero, so a flickering guess doesn't add up to a sure one
+    keep = ((g["conf"].transform("max") >= SURE_CONF) & (g["conf"].transform("sum") / frames >= MEAN_CONF)).to_numpy()
+    keep |= (g["conf"].transform("max") >= VERY_SURE).to_numpy()
+    section = np.r_[0, np.cumsum(jump)]
+    long = path.groupby(section)["frame"].transform(lambda s: s.max() - s.min() + 1).to_numpy() >= MIN_PIECE_S * fps
+    long |= path.groupby(section)["conf"].transform("max").to_numpy() >= VERY_SURE
+    return path[keep & long].reset_index(drop=True)
+
+
+def fill_path(path: pd.DataFrame, frames: np.ndarray, fps: float, w: int = 1280, h: int = 720) -> pd.DataFrame:
     """One row per frame, short hidden stretches filled in along the direction the ball was going."""
     out = pd.DataFrame({"frame": frames}).merge(path, on="frame", how="left")
     out["seen"] = out["conf"].notna()
@@ -134,8 +166,12 @@ def fill_path(path: pd.DataFrame, frames: np.ndarray, fps: float) -> pd.DataFram
     cols = ["dx", "dy", "dz"]
     v = out[cols].to_numpy()
     shot = out["shot"].to_numpy()
+    px = out[["px", "py"]].to_numpy()
+    edge = np.minimum(px, np.array([w, h]) - px).min(1) < EDGE_PX
     for a, b in zip(at, at[1:]):
         ft = np.linalg.norm(v[b] - v[a]) * TYPICAL_FT
+        if b - a > 0.3 * fps and (edge[a] or edge[b]):
+            continue
         if 1 < b - a <= MAX_HIDDEN_S * fps and shot[a] == shot[b] and ft < MAX_BALL_SPEED * (b - a) / fps:
             t = np.arange(1, b - a)[:, None] / (b - a)
             v[a + 1:b] = v[a] * (1 - t) + v[b] * t
@@ -160,17 +196,48 @@ def hold_cost(cam: np.ndarray, ray: np.ndarray, feet: np.ndarray) -> np.ndarray:
     return np.minimum(off ** 2, 12.0)
 
 
+def box_cost(ball: pd.DataFrame, boxes: pd.DataFrame, at_rim: np.ndarray, fps: float) -> pd.Series:
+    """Extra cost per (frame, player) when the ball is outside their box or flying past them.
+
+    Everything is measured in the player's own body heights, so it works near and far, and
+    against the player instead of the picture, so the camera panning doesn't matter. Speed is
+    ignored at the rim, a dunk is fast too."""
+    b = boxes[["frame", "player", "x1", "y1", "x2", "y2"]].merge(
+        ball[["frame", "px", "py", "seen"]].assign(at_rim=at_rim), on="frame")
+    b = b[b["px"].notna()].sort_values(["player", "frame"]).reset_index(drop=True)
+    high = (b["y2"] - b["y1"]).groupby(b["player"]).transform(lambda s: s.rolling(9, center=True, min_periods=1).median())
+    side = np.maximum(np.maximum(b["x1"] - b["px"], b["px"] - b["x2"]), 0) / high
+    up = np.maximum(np.maximum(b["y1"] - b["py"], b["py"] - b["y2"]), 0) / high
+    cost = (np.maximum(np.hypot(side, up) - BOX_SLACK, 0) / 0.12) ** 2
+    # speed past the player over about a tenth of a second
+    k = max(int(round(0.05 * fps)), 1)
+    x, y = (b["px"] - (b["x1"] + b["x2"]) / 2) / high, (b["py"] - b["y1"]) / high
+    g = b.groupby("player")
+    prev, nxt = g["frame"].shift(k), g["frame"].shift(-k)
+    ok = (nxt - prev == 2 * k) & b["seen"] & ~b["at_rim"]
+    vx = (x.groupby(b["player"]).shift(-k) - x.groupby(b["player"]).shift(k)).abs() * BODY_FT * fps / (2 * k)
+    vy = (y.groupby(b["player"]).shift(-k) - y.groupby(b["player"]).shift(k)).abs() * BODY_FT * fps / (2 * k)
+    vy = vy.where(y < 0.35, 0)                                # below the chest that's just a dribble
+    fast = np.maximum(np.hypot(vx, vy) - FLY_FT, 0) / 6
+    cost += np.where(ok, np.minimum(fast.fillna(0) ** 2, 4.0), 0.0)
+    return pd.Series(np.minimum(cost, 12.0).to_numpy(), index=pd.MultiIndex.from_frame(b[["frame", "player"]]))
+
+
 def ref_spots(pos: pd.DataFrame, boxes: pd.DataFrame) -> pd.DataFrame:
     """Where the refs stand: people on the floor who weren't kept as players and look like refs."""
     kept = pd.MultiIndex.from_frame(pos[["frame", "track_id"]]).isin(
         pd.MultiIndex.from_frame(boxes[["frame", "track_id"]]))
     looks = (pos["p_ref"] + (pos["cls"] != 0)) / 2
-    vote = looks.groupby([pos["shot"], pos["track_id"]]).transform("mean")
+    # over about a second, not the whole ID: an ID can start on a ref and end up on a player
+    vote = looks.groupby([pos["shot"], pos["track_id"]]).transform(
+        lambda s: s.rolling(31, center=True, min_periods=1).mean())
     r = pos[~kept & (vote > 0.5) & pos["on_court"] & (pos["track_id"] >= 0)]
-    return r[["frame", "court_x", "court_y"]].rename(columns={"court_x": "x", "court_y": "y"})
+    return r[["frame", "court_x", "court_y", "track_id", "x1", "y1", "x2", "y2"]].rename(
+        columns={"court_x": "x", "court_y": "y", "track_id": "player"})
 
 
-def find_holder(ball: pd.DataFrame, tracks: pd.DataFrame, refs: pd.DataFrame, cam: np.ndarray, fps: float) -> np.ndarray:
+def find_holder(ball: pd.DataFrame, tracks: pd.DataFrame, boxes: pd.DataFrame, refs: pd.DataFrame, cam: np.ndarray,
+                fps: float) -> np.ndarray:
     """Player number holding the ball in each frame, 0 when it's in the air or unknown, REF for a ref.
 
     There are two "in the air" states, one per team that touched it last. That's how the model
@@ -185,15 +252,25 @@ def find_holder(ball: pd.DataFrame, tracks: pd.DataFrame, refs: pd.DataFrame, ca
     cost[:, :2] = AIR_COST
     by, ref_by = dict(tuple(tracks.groupby("frame"))), dict(tuple(refs.groupby("frame")))
     d = ball[["dx", "dy", "dz"]].to_numpy()
+    to_rim = np.nan_to_num(rim_gap(cam, d), nan=99.0).min(1)
+    near = to_rim < RIM_FT
+    extra = {f: g.droplevel(0) for f, g in box_cost(ball, boxes, to_rim < DUNK_FT, fps).groupby(level=0)}
+    ref_extra = box_cost(ball, refs, to_rim < DUNK_FT, fps)
     for k, f in enumerate(ball["frame"]):
         g = by.get(f)
         if np.isnan(d[k, 0]):
             cost[k] = 0.0                                     # no idea where the ball is: nothing changes
             continue
         if g is not None:
-            cost[k, [col[p] for p in g["player"]]] = hold_cost(cam, d[k], g[["x", "y"]].to_numpy())
+            c = hold_cost(cam, d[k], g[["x", "y"]].to_numpy())
+            if f in extra:
+                c = c + extra[f].reindex(g["player"]).fillna(0.0).to_numpy()
+            cost[k, [col[p] for p in g["player"]]] = np.minimum(c, 12.0)
         if f in ref_by:
-            cost[k, 2] = hold_cost(cam, d[k], ref_by[f][["x", "y"]].to_numpy()).min()
+            g = ref_by[f]
+            c = hold_cost(cam, d[k], g[["x", "y"]].to_numpy())
+            c = c + ref_extra.reindex(pd.MultiIndex.from_product([[f], g["player"]])).fillna(0.0).to_numpy()
+            cost[k, 2] = min(c.min(), 12.0)
     cost *= np.where(ball["seen"], 1.0, HIDDEN_WEIGHT)[:, None] * 30 / fps
 
     # move[i, j] is what it costs to go from state i to state j
@@ -210,12 +287,14 @@ def find_holder(ball: pd.DataFrame, tracks: pd.DataFrame, refs: pd.DataFrame, ca
     move[np.arange(m), np.arange(m)] = 0.0
     at_rim = move.copy()
     at_rim[:2, :2] = 0.0
-    near = np.nan_to_num(rim_gap(cam, d), nan=99.0).min(1) < RIM_FT
+    # after a basket it's anybody's too, once it's clear of the rim
+    since = np.arange(n) - pd.Series(np.where(near, np.arange(n), np.nan)).ffill().fillna(-1e9).to_numpy()
+    loose = near | ((since > 0.4 * fps) & (since < 1.4 * fps))
     shot = ball["shot"].ffill().bfill().to_numpy()
 
     total, back = cost[0].copy(), np.zeros((n, m), int)
     for k in range(1, n):
-        step = np.zeros((m, m)) if shot[k] != shot[k - 1] else at_rim if near[k] else move
+        step = np.zeros((m, m)) if shot[k] != shot[k - 1] else at_rim if loose[k] else move
         through = total[:, None] + step
         back[k] = through.argmin(0)
         total = through.min(0) + cost[k]
@@ -310,12 +389,21 @@ def find_events(ball: pd.DataFrame, holder: np.ndarray, tracks: pd.DataFrame, ca
     spot = tracks.set_index(["player", "frame"])[["x", "y"]]
     frames, d = ball["frame"].to_numpy(), ball[["dx", "dy", "dz"]].to_numpy()
     gap = np.nan_to_num(rim_gap(cam, d), nan=99.0)
+    for a, b, p in _runs(holder):
+        z = d[a:b, 2] * TYPICAL_FT
+        if p > 0 and b - a < FALL_S * fps and gap[a:b].min() > RIM_FT and z[0] - z[-1] > 2 and np.mean(np.diff(z) < 0) > 0.85:
+            holder[a:b] = 0                                   # it dropped right past them
     # the same player picking it back up is one possession, unless it went to the rim in between
     holds: list[list[int]] = []
     for a, b, p in _runs(holder):
         if not p:
             continue
-        if holds and holds[-1][2] == p and a - holds[-1][1] < fps and gap[holds[-1][1]:a + 1].min() > RIM_FT:
+        # out of sight for longer is fine too, as long as it wasn't seen going anywhere
+        if holds and holds[-1][2] == p and gap[holds[-1][1]:a + 1].min() > RIM_FT and (
+                a - holds[-1][1] < fps
+                or (a - holds[-1][1] < KEEP_S * fps and seen[holds[-1][1]:a].mean() < 0.4)):
+            if p > 0:
+                holder[holds[-1][1]:a] = p                    # a hard dribble, or their body hid it
             holds[-1][1] = b
         else:
             holds.append([a, b, p])
@@ -394,9 +482,27 @@ def find_events(ball: pd.DataFrame, holder: np.ndarray, tracks: pd.DataFrame, ca
     return pd.DataFrame(rows), holder
 
 
+def bounces(ball: pd.DataFrame, holder: np.ndarray, cam: np.ndarray, fps: float) -> dict[int, np.ndarray]:
+    """Floor spots where a loose ball hit the floor. The ball is only on the floor when it bounces,
+    so that's the one moment the camera's view of it gives an exact spot."""
+    d, seen, out = ball[["dx", "dy", "dz"]].to_numpy(), ball["seen"].to_numpy(), {}
+    n = max(int(round(0.07 * fps)), 2)
+    for k in range(n, len(ball) - n):
+        if holder[k - 1:k + 2].any() or not seen[k - n:k + n + 1].all():
+            continue
+        z = d[k - n:k + n + 1, 2] * TYPICAL_FT
+        if z.argmin() != n or z[0] - z[n] < 0.35 or z[-1] - z[n] < 0.25 or d[k, 2] > -0.05:
+            continue
+        spot = (cam + d[k] * (0.4 - cam[2]) / d[k, 2])[:2]
+        # a real one lands on or near the court
+        if -6 < spot[0] < 56 and -6 < spot[1] < 100:
+            out[k] = spot
+    return out
+
+
 def place_ball(ball: pd.DataFrame, holder: np.ndarray, events: pd.DataFrame, tracks: pd.DataFrame,
-               fps: float) -> np.ndarray:
-    """Floor spot for every frame: the holder's feet, straight lines in between."""
+               cam: np.ndarray, fps: float) -> np.ndarray:
+    """Floor spot for every frame: the holder's feet, where it bounced, straight lines in between."""
     spot = tracks.set_index(["player", "frame"])[["x", "y"]]
     frames = ball["frame"].to_numpy()
     xy = np.full((len(ball), 2), np.nan)
@@ -408,6 +514,9 @@ def place_ball(ball: pd.DataFrame, holder: np.ndarray, events: pd.DataFrame, tra
             k = int(round(e.end * fps)) - frames[0]
             if 0 <= k < len(xy) and np.isnan(xy[k, 0]):
                 xy[k] = RIMS[0 if e.rim == "left" else 1][:2]
+    for k, spot_xy in bounces(ball, holder, cam, fps).items():
+        if np.isnan(xy[k, 0]):
+            xy[k] = spot_xy
     at = np.flatnonzero(~np.isnan(xy[:, 0]))
     shot = ball["shot"].ffill().bfill().to_numpy()
     for a, b in zip(at, at[1:]):
@@ -417,8 +526,8 @@ def place_ball(ball: pd.DataFrame, holder: np.ndarray, events: pd.DataFrame, tra
     return xy
 
 
-def follow_ball(spots: pd.DataFrame, calib: pd.DataFrame, tracks: pd.DataFrame, refs: pd.DataFrame, fps: float,
-                w: int = 1280, h: int = 720) -> tuple[pd.DataFrame, pd.DataFrame]:
+def follow_ball(spots: pd.DataFrame, calib: pd.DataFrame, tracks: pd.DataFrame, boxes: pd.DataFrame,
+                refs: pd.DataFrame, fps: float, w: int = 1280, h: int = 720) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Everything after detection. calib is the per frame court fit from court_track.py."""
     calib = calib[calib["ok"]].set_index("frame")
     P = {f: full_camera(r.reshape(3, 3), w, h)
@@ -429,7 +538,7 @@ def follow_ball(spots: pd.DataFrame, calib: pd.DataFrame, tracks: pd.DataFrame, 
     s["dx"], s["dy"], s["dz"] = d.T
     s["shot"] = calib["shot"].reindex(s["frame"]).to_numpy()
     frames = np.arange(min(P), max(P) + 1)
-    ball = fill_path(best_path(s, fps), frames, fps)
+    ball = fill_path(drop_strays(best_path(s, fps), fps), frames, fps, w, h)
     ball["shot"] = calib["shot"].reindex(frames).to_numpy()
     # pixels for the filled in frames too
     for k in np.flatnonzero(~ball["seen"] & ball["dx"].notna()):
@@ -437,11 +546,11 @@ def follow_ball(spots: pd.DataFrame, calib: pd.DataFrame, tracks: pd.DataFrame, 
         if f in P:
             q = P[f][:, :3] @ ball.loc[k, ["dx", "dy", "dz"]].to_numpy(float)
             ball.loc[k, ["px", "py"]] = q[:2] / q[2]
-    holder = find_holder(ball, tracks, refs, cam, fps)
+    holder = find_holder(ball, tracks, boxes, refs, cam, fps)
     events, holder = find_events(ball, holder, tracks, cam, fps)
     ball["time_s"], ball["holder"] = ball["frame"] / fps, holder
     ball["team"] = pd.Series(holder).map(tracks.groupby("player")["team"].first()).to_numpy()
-    ball[["x", "y"]] = place_ball(ball, holder, events, tracks, fps)
+    ball[["x", "y"]] = place_ball(ball, holder, events, tracks, cam, fps)
     return ball, events
 
 
@@ -462,7 +571,7 @@ def main(argv: list[str]) -> int:
     fps = float((pos["frame"] / pos["time_s"].replace(0, np.nan)).median())
     boxes, tracks = build(pos, fps)
     spots = detect(args.video, int(calib["frame"].min()), len(calib), args.weights)
-    ball, events = follow_ball(spots, calib, tracks, ref_spots(pos, boxes), fps)
+    ball, events = follow_ball(spots, calib, tracks, boxes, ref_spots(pos, boxes), fps)
     ball.drop(columns=["dx", "dy", "dz"]).to_parquet(folder / f"{args.clip}_ball.parquet", index=False)
     events.round(2).to_csv(folder / f"{args.clip}_events.csv", index=False)
     print(f"ball seen on {ball['seen'].mean():.0%} of frames, placed on the floor on {ball['x'].notna().mean():.0%}, "
