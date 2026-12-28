@@ -17,6 +17,11 @@ Writes data/play_by_play/<game id>_snapped.csv, the event table plus:
 Usage:
     python scripts/snap_events.py --game 3708160
     python scripts/snap_events.py --game 3708160 --check    (match on time only, see if team and distance agree)
+    python scripts/snap_events.py --game 3708160 --names    (after name_players.py)
+
+--names goes back over it with the player names. If the player it picked isn't the one the scorer wrote
+down, it looks for a moment right around there when the right player did have the ball. That goes in
+data/play_by_play/<game id>_named.csv, with a name_check column: agrees, moved, differs, or unknown.
 """
 from __future__ import annotations
 
@@ -164,12 +169,64 @@ def snap(film: pd.DataFrame, clips: pd.DataFrame, color: dict[str, str], time_on
     return out
 
 
+# how far around the first guess the right player's touch can be, in seconds
+NEARBY = {"REBOUND DEF": (-0.5, 4), "REBOUND OFF": (-0.5, 4), "ASSIST": (-6, 2), "STEAL": (-2.5, 3), "TURNOVER": (-3, 2)}
+
+
+def use_names(snapped: pd.DataFrame) -> pd.DataFrame:
+    out = snapped.copy()
+    out["name_check"] = None
+    for clip, g in out[out["player_id"].notna() & (out["player"] != "TEAM")].groupby("clip"):
+        f = POS / f"{clip}_names.parquet"
+        if not f.exists():
+            continue
+        names = pd.read_parquet(f)
+        mid = (names["start"] + names["end"]) / 2
+        e = pd.read_csv(POS / f"{clip}_events.csv")
+        holds = e[e["event"] == "hold"]
+
+        def name_of(player: float, t: float) -> str | None:
+            off = (mid - t).abs()[names["player"] == player]
+            return names.at[off.idxmin(), "name"] if len(off) and off.min() < 2 else None
+
+        for r in g.itertuples():
+            now = name_of(r.player_id, r.moment_s)
+            if now is None or now == r.player:
+                out.at[r.Index, "name_check"] = "unknown" if now is None else "agrees"
+                continue
+            out.at[r.Index, "name_check"] = "differs"
+            if r.how == "shot":                       # the ball's flight was seen leaving someone, leave it
+                continue
+            lo, hi = NEARBY.get(r.event, (-2.5, 1.5))
+            near = [h for h in holds.itertuples() if h.end > r.moment_s + lo and h.start < r.moment_s + hi
+                    and name_of(h.player, (h.start + h.end) / 2) == r.player]
+            if near:
+                h = min(near, key=lambda h: min(abs(h.start - r.moment_s), abs(h.end - r.moment_s)))
+                # rebounds and steals are when they get it, everything else is when they let it go
+                t = h.start if r.event in ("REBOUND DEF", "REBOUND OFF", "STEAL") else h.end
+                out.loc[r.Index, ["moment_s", "player_id", "court_x", "court_y", "name_check"]] = [
+                    t, h.player, h.x, h.y, "moved"]
+    return out
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--game", required=True, help="Synergy game id, like 3708160")
     p.add_argument("--home", choices=["light", "dark"], default="light", help="Home jersey color")
     p.add_argument("--check", action="store_true", help="Match on time only, then see if team and distance agree")
+    p.add_argument("--names", action="store_true", help="Use the names from name_players.py to fix wrong picks")
     args = p.parse_args(argv)
+    if args.names:
+        done = PBP / f"{args.game}_snapped.csv"
+        if not done.exists():
+            print(f"not found: {done}, run this without --names first", file=sys.stderr)
+            return 2
+        out = use_names(pd.read_csv(done))
+        out.round(2).to_csv(PBP / f"{args.game}_named.csv", index=False)
+        print(out.dropna(subset=["name_check"]).groupby(["event", "name_check"]).size().unstack(fill_value=0).to_string())
+        print(out["name_check"].value_counts().to_string())
+        print(f"wrote {PBP / args.game}_named.csv")
+        return 0
     film, clips = PBP / f"{args.game}_film.csv", POS / f"g{args.game}_clips.csv"
     for f in (film, clips):
         if not f.exists():

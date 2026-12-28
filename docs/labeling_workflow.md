@@ -247,3 +247,23 @@ team and distance agree, which is a fair way to see if it's working.
 
 The `how` column says how each event was matched. `clock only` means nothing
 matched and you only have the time off the clock.
+
+## 14. Put names on the players
+
+```
+python scripts/number_model.py
+python scripts/lineups.py "<box score pdf>" --game 3708160
+python scripts/name_players.py "<game folder>" --game 3708160
+python scripts/snap_events.py --game 3708160 --names
+```
+
+The first line only needs to run once. It teaches a small network to read jersey
+numbers off jerseys it draws. `lineups.py` works out which five were on the floor
+at every moment from the starters and subs, and checks everyone's minutes against
+the box score.
+
+`name_players.py` teaches the number reader what this game's jerseys look like,
+which takes about 6 minutes the first time. Then it learns what each player looks
+like so it can still name them when the number is hidden. It never sees the names
+in the play by play, so how often they agree is a fair test. The last line uses
+the names to fix rebounds, assists and steals that got put on the wrong player.
