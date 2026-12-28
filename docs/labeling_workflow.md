@@ -210,3 +210,22 @@ listed as `after a shot`, not a turnover.
 
 It doesn't know makes from misses, and a ball knocked out of bounds isn't its own
 event yet.
+
+## 12. Line the play by play up with the film
+
+```
+python scripts/clock_model.py
+python scripts/play_by_play.py "<box score pdf>" --game 3708160
+python scripts/read_clock.py "<game folder>" --game 3708160 --learn 2
+python scripts/match_events.py --game 3708160
+```
+
+The first line only needs to run once. It teaches a small network to read the
+clock above the basket using panels it draws itself. `play_by_play.py` turns the
+PDF into a table and checks its totals against the box score. `read_clock.py`
+reads the game clock and shot clock for the whole game, and `--learn 2` lets it
+practice on that gym's clock first. `match_events.py` puts every event at its
+moment in the film.
+
+The scorer types things in live, so an event can land a few seconds after the
+play. I've only tried this at Carver so far.
