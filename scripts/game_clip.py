@@ -39,10 +39,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
-from ultralytics import YOLO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from court_check import DEFAULT_WEIGHTS as COURT_WEIGHTS, game_and_segment, track_video  # noqa: E402
+from court_check import DEFAULT_WEIGHTS as COURT_WEIGHTS, HALF, game_and_segment, load_yolo, track_video  # noqa: E402
 from ncaa_court import COURT_LENGTH, COURT_WIDTH, court_lines  # noqa: E402
 from court_track import calibration_table  # noqa: E402
 from court_tracker import CourtTracker  # noqa: E402
@@ -107,14 +106,14 @@ def blank_diagram() -> np.ndarray:
 def detect(args: argparse.Namespace, calib_path: Path) -> tuple[pd.DataFrame, float, int, int]:
     """Run both models over the clip. Returns raw positions, fps, first frame, frame count."""
     print("finding the court")
-    track = track_video(YOLO(args.court), args.video, args.start, args.seconds, 960, 0.5)
+    track = track_video(load_yolo(args.court), args.video, args.start, args.seconds, 960, 0.5)
     if track is None:
         raise SystemExit(2)
     n, fps = len(track.ok), track.fps
     calib_path.parent.mkdir(parents=True, exist_ok=True)
     calibration_table(track).to_parquet(calib_path, index=False)      # ball_track.py needs it
     print("finding players")
-    detector, team_net = YOLO(args.players), team_model.load(args.team)
+    detector, team_net = load_yolo(args.players), team_model.load(args.team)
     tracker = CourtTracker(fps, args.conf)
     cap = cv2.VideoCapture(args.video)
     cap.set(cv2.CAP_PROP_POS_FRAMES, track.first_frame)
@@ -130,7 +129,7 @@ def detect(args: argparse.Namespace, calib_path: Path) -> tuple[pd.DataFrame, fl
         if not imgs:
             break
         # unsure boxes (down to 0.1) go to the tracker too: they can continue a player but not start one
-        results = detector.predict(imgs, imgsz=1280, conf=0.1, verbose=False)
+        results = detector.predict(imgs, imgsz=1280, conf=0.1, half=HALF, verbose=False)
         for img, res in zip(imgs, results):
             if k > 0 and track.shots[k] != track.shots[k - 1]:
                 tracker.reset()                               # camera cut, nobody carries over

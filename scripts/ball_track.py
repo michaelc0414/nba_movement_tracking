@@ -80,15 +80,15 @@ REF = -1                # holder code for a ref: the ball is dead
 
 
 def detect(video: str, first: int, n: int, weights: str) -> pd.DataFrame:
-    from ultralytics import YOLO
-    model, cap = YOLO(weights), cv2.VideoCapture(video)
+    from court_check import HALF, load_yolo
+    model, cap = load_yolo(weights), cv2.VideoCapture(video)
     cap.set(cv2.CAP_PROP_POS_FRAMES, first)
     rows, k = [], 0
     while k < n:
         imgs = [im for ok, im in (cap.read() for _ in range(min(8, n - k))) if ok]
         if not imgs:
             break
-        for r in model.predict(imgs, imgsz=1280, conf=MIN_CONF, verbose=False):
+        for r in model.predict(imgs, imgsz=1280, conf=MIN_CONF, half=HALF, verbose=False):
             for b, c in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()):
                 rows.append((first + k, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, b[2] - b[0], b[3] - b[1], float(c)))
             k += 1

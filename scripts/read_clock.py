@@ -115,13 +115,27 @@ def best_chain(t: np.ndarray, v: np.ndarray, w: np.ndarray, start_new: np.ndarra
     return chain[::-1]
 
 
+def fake_tenths(keep: pd.DataFrame) -> np.ndarray:
+    """Halftime counts down on the same clock, and 1:17 can pass for 1.7 seconds left. Real tenths fly
+    by, ten a second. These change by one a second."""
+    bad = np.zeros(len(keep), bool)
+    tenths = keep["digits"].map(lambda d: d[4] == POINT).to_numpy()
+    for _, g in keep[tenths].groupby(["segment", "half"]):
+        dt, drop = g["t"].diff(), -g["v"].diff()
+        moving = (dt <= 1.1) & (drop > 0.01)
+        if moving.sum() >= 4 and (drop / dt)[moving].median() < 0.5:
+            bad[keep.index.get_indexer(g.index)] = True
+    return bad
+
+
 def fit_together(where: list[tuple[int, int, float]], prob: list[np.ndarray]) -> pd.DataFrame:
     rows = [(s, f, t, v, q, k, d) for k, ((s, f, t), got) in enumerate(zip(where, candidates(prob))) for v, q, d in got]
     c = pd.DataFrame(rows, columns=["segment", "frame", "t", "v", "w", "panel", "digits"])
     c = c.sort_values(["t", "w"]).reset_index(drop=True)
     keep = c.iloc[best_chain(c["t"].to_numpy(), c["v"].to_numpy(), c["w"].to_numpy(), c["segment"].to_numpy())].copy()
     keep["half"] = 1 + (keep["v"].diff() > 60).cumsum()
-    return keep.reset_index(drop=True)
+    keep = keep.reset_index(drop=True)
+    return keep[~fake_tenths(keep)].reset_index(drop=True)
 
 
 def lessons(x: np.ndarray, prob: list[np.ndarray], keep: pd.DataFrame, where: list) -> tuple[np.ndarray, np.ndarray]:

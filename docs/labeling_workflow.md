@@ -229,3 +229,21 @@ moment in the film.
 
 The scorer types things in live, so an event can land a few seconds after the
 play. I've only tried this at Carver so far.
+
+## 13. Snap events to the exact moment
+
+```
+python scripts/track_game.py "<game folder>" --game 3708160
+python scripts/snap_events.py --game 3708160 --check
+python scripts/snap_events.py --game 3708160
+```
+
+`track_game.py` tracks the players and ball around every shot, steal and
+turnover. It took about 35 minutes for one game on my laptop, and it picks up
+where it left off if you stop it. `snap_events.py` lines the scorer's list up
+with what the trackers saw, so each shot gets its real release time and spot on
+the floor. With `--check` it only matches on time, then tells you how often the
+team and distance agree, which is a fair way to see if it's working.
+
+The `how` column says how each event was matched. `clock only` means nothing
+matched and you only have the time off the clock.

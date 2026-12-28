@@ -25,10 +25,12 @@ import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from ultralytics import YOLO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,12 +46,19 @@ COURT_XY = np.array([KEYPOINT_XY[n] for n in KEYPOINT_NAMES], dtype=np.float64)
 
 DEVICE: str | None = None
 BATCH = 8   # frames per model call when reading video
+HALF = torch.cuda.is_available()   # half precision, about a third faster with the same answers
+
+
+@lru_cache(maxsize=4)
+def load_yolo(weights: str) -> YOLO:
+    """Load a model once and keep it, so running a whole game doesn't reload it for every clip."""
+    return YOLO(weights)
 
 
 def predict_many(model: YOLO, images: list[np.ndarray], imgsz: int) -> list[tuple[np.ndarray, np.ndarray] | None]:
     """Pixel xy (28, 2) and confidence (28,) of the most confident court in each image, or None."""
     out = []
-    for r in model.predict(images, imgsz=imgsz, verbose=False, device=DEVICE):
+    for r in model.predict(images, imgsz=imgsz, verbose=False, device=DEVICE, half=HALF and DEVICE != "cpu"):
         if r.keypoints is None or r.boxes is None or len(r.boxes) == 0:
             out.append(None)
             continue
@@ -201,6 +210,7 @@ def game_and_segment(video: str) -> tuple[str, str]:
             f"{int(seg.group(1)):02d}" if seg else re.sub(r"\W+", "", path.stem))
 
 
+@lru_cache(maxsize=16)
 def video_camera(model: YOLO, video: str, w: int, h: int, imgsz: int, kpt_conf: float) -> np.ndarray | None:
     cam = camera_from_labels(LABEL_DIR, game_and_segment(video)[0], w, h)
     if cam is not None:
