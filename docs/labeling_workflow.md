@@ -267,3 +267,19 @@ which takes about 6 minutes the first time. Then it learns what each player look
 like so it can still name them when the number is hidden. It never sees the names
 in the play by play, so how often they agree is a fair test. The last line uses
 the names to fix rebounds, assists and steals that got put on the wrong player.
+
+## 15. Split the game into possessions
+
+```
+python scripts/possessions.py --game 3708160
+```
+
+This makes one row per possession: who had it, how it started and ended, the
+points, how long it took, both fives and where it is in the film. It also saves
+where the named players were during each one, turned so the offense always goes
+the same way.
+
+It prints a few checks. The points should match the final score, the number of
+possessions should be close to the box score formula, and the ball tracker should
+have the right team holding the ball most of the time. The scorer can type a
+steal in a few seconds late, so the start of a possession can be off by that much.
