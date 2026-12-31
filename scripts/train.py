@@ -55,6 +55,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--weights", default=None, help="Start from different weights")
     p.add_argument("--name", default=None, help="Run name (default: the task name)")
     p.add_argument("--patience", type=int, default=None, help="Early stopping epochs (0 turns it off)")
+    p.add_argument("--workers", type=int, default=2, help="Processes loading images. Each takes about half a GB, twice over")
     args = p.parse_args(argv)
 
     cfg = TASKS[args.task]
@@ -77,6 +78,7 @@ def main(argv: list[str]) -> int:
         imgsz=cfg["imgsz"],
         batch=args.batch or cfg["batch"],
         device=0,
+        workers=args.workers,
         project="wwu",
         name=args.name or args.task,
         patience=cfg["patience"] if args.patience is None else args.patience,

@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -31,6 +32,18 @@ EVENT = re.compile(r"^(GOOD|MISS)?\s*(.+?)\s+by\s+([^()]+?)\s*((?:\([^)]*\)\s*)*
 PERIOD = re.compile(r"^\s*(\d)(?:st|nd|rd|th)\s+(Half|OT|Overtime)\s+Play\s+By\s+Play", re.I)
 
 
+OVERTIME = re.compile(r"^\s*OT\s*(\d)\s+Play\s+By\s+Play", re.I)
+TITLE = re.compile(r"^\s*(.+?)\s+\([^()]*\)\s+-vs-\s+(.+?)\s+\([^()]*\)\s*$")
+
+
+def game_info(text: str) -> dict[str, str]:
+    """Who played and when, from the top of the page."""
+    lines = text.splitlines()[:8]
+    m = next((m for m in map(TITLE.match, lines) if m), None)
+    date = next((m for m in (re.search(r"\b(\d{2})/(\d{2})/(\d{2})\b", line) for line in lines) if m), None)
+    return {"away": m[1] if m else "", "home": m[2] if m else "", "date": f"20{date[3]}-{date[1]}-{date[2]}" if date else ""}
+
+
 def pdf_text(pdf: str, mode: str = "-simple") -> str:
     tool = shutil.which("pdftotext") or (GIT_COPY if Path(GIT_COPY).exists() else None)
     if tool is None:
@@ -41,12 +54,20 @@ def pdf_text(pdf: str, mode: str = "-simple") -> str:
 def parse(text: str) -> pd.DataFrame:
     rows, skipped, half, clock, score, left, wide = [], [], 0, None, (0, 0), "", ""
     for line in text.replace("\f", "\n").splitlines():
+        extra = OVERTIME.match(line)
+        if extra:
+            half, clock, left = 2 + int(extra[1]), None, ""
+            continue
         head = PERIOD.match(line)
         if head:
             half = int(head[1]) + (2 if head[2].lower() != "half" else 0)
             clock, left = None, ""
             continue
         if not half or not line.strip() or line.strip().startswith("VISITORS"):
+            continue
+        tie = re.fullmatch(r"\s*(\d+)-(\d+)\s*", line)
+        if tie:                                                     # a tie score gets a line of its own
+            score = int(tie[1]), int(tie[2])
             continue
         if re.fullmatch(r"\s*\d+-\s*", line):                       # a score like 55-100 wraps after the dash
             wide = line.strip()
@@ -129,10 +150,14 @@ def main(argv: list[str]) -> int:
         return 2
     text = pdf_text(args.pdf)
     t = parse(text)
+    mine, box = totals(t), box_totals(text)
+    final = (t["away"].iloc[-1], t["home"].iloc[-1])
+    if box and final != (box["away"]["pts"], box["home"]["pts"]) and final[::-1] == (box["away"]["pts"], box["home"]["pts"]):
+        t[["away", "home"]] = t[["home", "away"]].to_numpy()        # some neutral site games list the score the other way
     OUT.mkdir(parents=True, exist_ok=True)
     t.to_csv(OUT / f"{args.game}.csv", index=False)
+    (OUT / f"{args.game}_info.json").write_text(json.dumps(game_info(text)), encoding="utf8")
     print(f"{len(t)} events, final score away {t['away'].iloc[-1]} home {t['home'].iloc[-1]}")
-    mine, box = totals(t), box_totals(text)
     for team in ("away", "home"):
         bad = {k: (mine[team][k], v) for k, v in box.get(team, {}).items() if mine[team][k] != v}
         print(f"{team}: {mine[team]}\n  " + ("no box score totals found to check" if team not in box else

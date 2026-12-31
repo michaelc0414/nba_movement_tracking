@@ -283,3 +283,46 @@ It prints a few checks. The points should match the final score, the number of
 possessions should be close to the box score formula, and the ball tracker should
 have the right team holding the ball most of the time. The scorer can type a
 steal in a few seconds late, so the start of a possession can be off by that much.
+
+## 16. Run whole games from one command
+
+```
+python scripts/run_games.py --match Evergreen
+```
+
+`--match` is any part of the Video Express folder name, or the game id. It finds the box score PDF in
+your Downloads by date and team names, then runs every step above and shows how far along each one is.
+You can stop it with Ctrl+C and run it again, finished clips are kept. A game takes a bit over an hour.
+
+Before tracking anything it checks the film. If the court lines don't fit, it skips the film and makes the
+file from the play by play only. `--no-film` does that on purpose.
+
+Each game ends up as one file in `data/export` with the checks it passed, what the columns mean, and the
+players, possessions and events tables. If the tracking misses one of the checks, like the tracker's shooter
+not matching the scorer's shooter often enough, the film columns are left out and the file says why. The play
+by play is still in there.
+
+Most shots won't have a location. Blank means the film didn't show it clearly enough, so use the locations
+for examples and tendencies and not for shooting percentages by zone.
+
+## 17. When the game clock can't be read
+
+Some film has no clock on it, or one that's too small or blurry to read. If less than 80% of it can be read,
+`run_games.py` works the clock out with `guess_clock.py` and keeps going.
+
+It uses the play by play and looks at which end of the floor the camera is on, how much the picture is moving,
+and where the fouls, timeouts and free throws are. Any bits of the clock that could be read help too. Once the
+game is tracked it goes again using the shots it saw.
+
+You can see how close it gets on a game where the clock was read:
+
+```
+python scripts/guess_clock.py "<game folder>" --game 3708160 --check
+```
+
+On the two games I tested it was usually about a second off, and within 5 seconds more than 90% of the time.
+It did worse on a TV broadcast with a lot of cuts, about 3.5 seconds off.
+
+It can also be wrong and not know it. So for these games the export checks each video file by itself, and only
+keeps the ones where the tracked shooters match the scorer. The rest are left blank. The `film_off_s` column is
+how far off it thinks it could be.

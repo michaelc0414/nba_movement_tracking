@@ -8,6 +8,9 @@
 4. Learn. Readings that fit have to be right, so with --learn they're used to teach the network this
    gym's clock, and then it reads the game again (self training).
 
+Some games have a TV scoreboard drawn on the film instead. That never moves, so if a few looks find a
+clock in the same spot, it's read from there with easyocr and the panels aren't needed.
+
 Between readings the clock is filled in. If it dropped exactly as much as the time that went by, it
 was running the whole way. If it dropped less, it was stopped somewhere in between and sure is False.
 
@@ -128,8 +131,141 @@ def fake_tenths(keep: pd.DataFrame) -> np.ndarray:
     return bad
 
 
-def fit_together(where: list[tuple[int, int, float]], prob: list[np.ndarray]) -> pd.DataFrame:
-    rows = [(s, f, t, v, q, k, d) for k, ((s, f, t), got) in enumerate(zip(where, candidates(prob))) for v, q, d in got]
+def text_reader():
+    import easyocr
+    return easyocr.Reader(["en"], gpu=torch.cuda.is_available(), verbose=False)
+
+
+# ESPN draws its clock like a digital watch, always in the same place on 720p film. Each digit is seven
+# bars that are lit or not, so there's nothing to guess
+ESPN_DIGITS = ((607, 616), (622, 631), (643, 653), (659, 668))          # left and right bars of each digit
+ESPN_BARS = {(1, 1, 1, 0, 1, 1, 1): 0, (0, 0, 1, 0, 0, 1, 0): 1, (1, 0, 1, 1, 1, 0, 1): 2, (1, 0, 1, 1, 0, 1, 1): 3,
+             (0, 1, 1, 1, 0, 1, 0): 4, (1, 1, 0, 1, 0, 1, 1): 5, (1, 1, 0, 1, 1, 1, 1): 6, (1, 0, 1, 0, 0, 1, 0): 7,
+             (1, 1, 1, 0, 0, 1, 0): 7, (1, 1, 1, 1, 1, 1, 1): 8, (1, 1, 1, 1, 0, 1, 1): 9, (0, 1, 1, 1, 0, 1, 1): 9,
+             (1, 1, 1, 1, 0, 1, 0): 9, (0, 1, 0, 1, 1, 1, 1): 6, (0,) * 7: None}
+
+
+def espn_text(im: np.ndarray) -> str:
+    """The clock as text, or nothing if the ESPN scoreboard isn't up or a digit doesn't make sense."""
+    if im.shape[:2] != (720, 1280):
+        return ""
+    g = im.min(2).astype(int)
+    if min(g[643:660, 600:604].mean(), g[643:660, 675:679].mean()) < 180 or np.median(g[636:638, 606:670]) > 90:
+        return ""
+
+    def lit(y: slice, x: slice) -> int:
+        return int(g[y, x].max(0 if y.stop - y.start < x.stop - x.start else 1).mean() > 120)
+
+    digits = []
+    for a, b in ESPN_DIGITS:
+        flat, left, right = slice(a + 3, b - 1), slice(a, a + 2), slice(b, b + 2)
+        up, down = slice(644, 650), slice(654, 660)
+        bars = (lit(slice(641, 643), flat), lit(up, left), lit(up, right), lit(slice(651, 653), flat),
+                lit(down, left), lit(down, right), lit(slice(661, 663), flat))
+        if bars not in ESPN_BARS:
+            return ""
+        digits.append(ESPN_BARS[bars])
+    a, b, c, d = digits
+    if g[658:661, 637:640].max() < 120 or b is None or c is None:
+        return ""
+    if g[644:647, 637:640].max() > 120:
+        return f"{a or ''}{b}:{c}{d}" if d is not None else ""
+    return f"{a or ''}{b}.{c}" if d is None else ""
+
+
+def has_espn(files: list[str]) -> bool:
+    looks = []
+    for f in [files[i] for i in np.unique(np.linspace(1, len(files) - 2, 6).astype(int))]:
+        cap = cv2.VideoCapture(f)
+        for q in (0.2, 0.5, 0.8):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) * q))
+            ok, im = cap.read()
+            looks.append(ok and bool(espn_text(im)))
+        cap.release()
+    return np.mean(looks) > 0.4
+
+
+def look_espn(path: str) -> tuple[float, int, list]:
+    cv2.setNumThreads(2)
+    cap, k, out = cv2.VideoCapture(path), 0, []
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    step = max(int(round(EVERY_S * fps)), 1)
+    while cap.grab():
+        if k % step == 0:
+            out.append((k, graphic_time(espn_text(cap.retrieve()[1]), 1.0), np.nan))
+        k += 1
+    return fps, k, out
+
+
+def find_graphic(files: list[str], reader) -> tuple[int, int, int, int] | None:
+    """Where the TV scoreboard's clock is (x0, y0, x1, y1), or None if there isn't one."""
+    boxes, looks = [], 0
+    for f in [files[i] for i in np.unique(np.linspace(1, len(files) - 2, 6).astype(int))]:
+        cap = cv2.VideoCapture(f)
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        for q in (0.2, 0.5, 0.8):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * q))
+            ok, im = cap.read()
+            if not ok:
+                continue
+            looks += 1
+            for box, text, p in reader.readtext(im[560:], mag_ratio=1.5):
+                if p > 0.5 and re.fullmatch(r"\d{1,2}[:.]\d\d", text.strip()):
+                    boxes.append((*box[0], *box[2]))
+        cap.release()
+    if not boxes:
+        return None
+    b = np.array(boxes, float)
+    mid = (b[:, :2] + b[:, 2:]) / 2
+    b = b[(np.abs(mid - np.median(mid, 0)) < 8).all(1)]
+    if len(b) < 0.5 * looks:
+        return None
+    return int(b[:, 0].min()) - 1, int(b[:, 1].min()) + 559, int(b[:, 2].max()) + 1, int(b[:, 3].max()) + 561
+
+
+def graphic_time(text: str, p: float) -> list[tuple[float, float, tuple]]:
+    """Same shape as candidates(). The last minute can show as plain seconds, or with tenths."""
+    if m := re.fullmatch(r"(\d{1,2})[:.](\d\d)", text):
+        v = int(m[1]) * 60 + int(m[2])
+        return [(float(v), p, (BLANK,) * 4 + (COLON,))] if int(m[2]) < 60 and v <= HALF_S else []
+    if m := re.fullmatch(r"(\d{1,2})[:.](\d)", text):
+        return [(int(m[1]) + int(m[2]) / 10, p, (BLANK,) * 4 + (POINT,))] if int(m[1]) < 60 else []
+    if re.fullmatch(r"\d{1,2}", text) and int(text) < 60:
+        return [(float(text), p * 0.5, (BLANK,) * 4 + (COLON,))]
+    return []
+
+
+def read_graphic(files: dict[int, str], box: tuple[int, int, int, int], reader) -> dict:
+    """{segment: (fps, frames, [(frame, clock candidates, shot clock)])}"""
+    x0, y0, x1, y1 = box
+
+    def ocr(img: np.ndarray, allow: str) -> tuple[str, float]:
+        big = cv2.cvtColor(cv2.resize(img, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC), cv2.COLOR_BGR2GRAY)
+        _, text, p = reader.recognize(big, allowlist=allow, detail=1)[0]
+        return text, float(p)
+
+    out = {}
+    for i, (s, f) in enumerate(sorted(files.items()), 1):
+        cap, k, rows = cv2.VideoCapture(f), 0, []
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        step = max(int(round(EVERY_S * fps)), 1)
+        while cap.grab():
+            if k % step == 0:
+                im = cap.retrieve()[1]
+                got = graphic_time(*ocr(im[y0:y1, x0:x1], "0123456789:."))
+                shot = np.nan
+                if got:
+                    text, p = ocr(im[y0:y1, x1 + 28:x1 + 80], "0123456789")
+                    shot = float(text) if p > 0.8 and text.isdigit() and int(text) <= 30 else np.nan
+                rows.append((k, got, shot))
+            k += 1
+        out[s] = (fps, k, rows)
+        print(f"{i}/{len(files)} segment {s}: a clock in {np.mean([bool(r[1]) for r in rows]):.0%} of looks", flush=True)
+    return out
+
+
+def fit_together(where: list[tuple[int, int, float]], found: list[list[tuple[float, float, tuple]]]) -> pd.DataFrame:
+    rows = [(s, f, t, v, q, k, d) for k, ((s, f, t), got) in enumerate(zip(where, found)) for v, q, d in got]
     c = pd.DataFrame(rows, columns=["segment", "frame", "t", "v", "w", "panel", "digits"])
     c = c.sort_values(["t", "w"]).reset_index(drop=True)
     keep = c.iloc[best_chain(c["t"].to_numpy(), c["v"].to_numpy(), c["w"].to_numpy(), c["segment"].to_numpy())].copy()
@@ -160,6 +296,52 @@ def lessons(x: np.ndarray, prob: list[np.ndarray], keep: pd.DataFrame, where: li
     return x[use], y[use]
 
 
+def read_panels(files: dict[int, str], segs: list[int], args: argparse.Namespace) -> tuple[dict, pd.DataFrame]:
+    """The lit panels above the baskets."""
+    saved = OUT / f"{args.game}_panels.pkl"
+    if saved.exists():
+        seen = pickle.loads(saved.read_bytes())
+        print(f"using the panels saved in {saved}, delete it to look again")
+    else:
+        with ProcessPoolExecutor(args.jobs) as pool:
+            seen = dict(zip(segs, pool.map(look, [files[s] for s in segs])))
+        saved.write_bytes(pickle.dumps(seen))
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    own = OUT / f"{args.game}.pt"          # each gym keeps its own reader, the shared one never changes
+    start = own if own.exists() and not args.learn else WEIGHTS
+    where, crops, offset, total = [], [], {}, 0.0
+    for s in segs:
+        fps, n, looks = seen[s]
+        offset[s] = total
+        total += n / fps
+        for f, found in looks:
+            for c in found:
+                where.append((s, f, offset[s] + f / fps))
+                crops.append(prepare(trim(c)))
+    x = np.stack(crops)
+    net = ClockNet().to(device)
+    net.load_state_dict(torch.load(start, weights_only=True, map_location=device))
+    made = many_drawn(10000, 500) if args.learn else None
+    for turn in range(args.learn + 1):
+        prob = predict(net, x, device)
+        keep = fit_together(where, candidates(prob))
+        print(f"round {turn}: {len(keep)} readings fit together, out of {len({(s, f) for s, f, _ in where})} looks with a panel")
+        if turn < args.learn:
+            rx, ry = lessons(x, prob, keep, where)
+            net = ClockNet().to(device)
+            net.load_state_dict(torch.load(start, weights_only=True, map_location=device))
+            fit(net, np.concatenate([rx, made[0]]), np.concatenate([ry, made[1]]), 5, 8e-4, device)
+    if args.learn:
+        torch.save(net.state_dict(), own)
+    tens, ones = prob[5][keep["panel"]], prob[6][keep["panel"]]
+    a, b = tens.argmax(1), ones.argmax(1)
+    v = np.where(a == BLANK, 0, a) * 10 + b
+    good = (b < 10) & (v <= 30) & (tens.max(1) * ones.max(1) > 0.6)
+    keep["shot_clock"] = np.where(good, v, np.nan)
+    return seen, keep
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("folder")
@@ -174,46 +356,37 @@ def main(argv: list[str]) -> int:
         return 2
     segs = sorted(files)
     OUT.mkdir(parents=True, exist_ok=True)
-    saved = OUT / f"{args.game}_panels.pkl"
-    if saved.exists():
-        seen = pickle.loads(saved.read_bytes())
-        print(f"using the panels saved in {saved}, delete it to look again")
+    espn = has_espn([files[s] for s in segs])
+    reader = None if espn else text_reader()
+    box = None if espn else find_graphic([files[s] for s in segs], reader)
+    if espn or box:
+        print("found the ESPN clock" if espn else f"found a TV scoreboard clock at {box}")
+        if espn:
+            with ProcessPoolExecutor(args.jobs) as pool:
+                seen = dict(zip(segs, pool.map(look_espn, [files[s] for s in segs])))
+        else:
+            seen = read_graphic(files, box, reader)
+        where, found, shots, total = [], [], [], 0.0
+        for s in segs:
+            fps, n, looks = seen[s]
+            for f, got, shot in looks:
+                where.append((s, f, total + f / fps))
+                found.append(got)
+                shots.append(shot)
+            total += n / fps
+        keep = fit_together(where, found)
+        print(f"{len(keep)} readings fit together, out of {sum(map(bool, found))} looks with a clock")
+        keep["shot_clock"] = np.array(shots)[keep["panel"]]
     else:
-        with ProcessPoolExecutor(args.jobs) as pool:
-            seen = dict(zip(segs, pool.map(look, [files[s] for s in segs])))
-        saved.write_bytes(pickle.dumps(seen))
+        seen, keep = read_panels(files, segs, args)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    where, crops, offset, total = [], [], {}, 0.0
-    for s in segs:
-        fps, n, looks = seen[s]
-        offset[s] = total
-        total += n / fps
-        for f, found in looks:
-            for c in found:
-                where.append((s, f, offset[s] + f / fps))
-                crops.append(prepare(trim(c)))
-    x = np.stack(crops)
-    net = ClockNet().to(device)
-    net.load_state_dict(torch.load(WEIGHTS, weights_only=True, map_location=device))
-    made = many_drawn(10000, 500) if args.learn else None
-    for turn in range(args.learn + 1):
-        prob = predict(net, x, device)
-        keep = fit_together(where, prob)
-        print(f"round {turn}: {len(keep)} readings fit together, out of {len({(s, f) for s, f, _ in where})} looks with a panel")
-        if turn < args.learn:
-            rx, ry = lessons(x, prob, keep, where)
-            net = ClockNet().to(device)
-            net.load_state_dict(torch.load(WEIGHTS, weights_only=True, map_location=device))
-            fit(net, np.concatenate([rx, made[0]]), np.concatenate([ry, made[1]]), 5, 8e-4, device)
-    if args.learn:
-        torch.save(net.state_dict(), WEIGHTS)
-    tens, ones = prob[5][keep["panel"]], prob[6][keep["panel"]]
-    a, b = tens.argmax(1), ones.argmax(1)
-    v = np.where(a == BLANK, 0, a) * 10 + b
-    good = (b < 10) & (v <= 30) & (tens.max(1) * ones.max(1) > 0.6)
-    keep["shot_clock"] = np.where(good, v, np.nan)
-
+    pbp = Path("data/play_by_play") / f"{args.game}.csv"
+    if pbp.exists():
+        extra = int(keep["half"].max()) - int(pd.read_csv(pbp)["half"].max())
+        if extra > 0:                   # some streams show the warmup countdown before the game
+            print(f"{extra} more periods than the box score has, so the first one was the warmup clock")
+            keep = keep.assign(half=keep["half"] - extra)
+            keep = keep[keep["half"] > 0].reset_index(drop=True)
     rows = []
     for s in segs:
         fps, n, _ = seen[s]

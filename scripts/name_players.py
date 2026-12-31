@@ -77,13 +77,13 @@ def cut(job: tuple[str, str]) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
 
 def cutouts(game: str, folder: str, jobs: int = 5) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
     saved = Path("data/numbers") / f"{game}.npz"
-    if not saved.exists():
-        clips = pd.read_csv(POS / f"g{game}_clips.csv")
+    clips = pd.read_csv(POS / f"g{game}_clips.csv")
+    if not saved.exists() or set(np.load(saved).get("clips", [])) != set(clips["clip"]):     # new or changed clips
         with ProcessPoolExecutor(jobs) as pool:
             got = list(pool.map(cut, [(c.clip, f"{folder}/Segment {c.segment}.mp4") for c in clips.itertuples()]))
         saved.parent.mkdir(parents=True, exist_ok=True)
         pd.concat([g[0] for g in got], ignore_index=True).to_parquet(saved.with_suffix(".parquet"))
-        np.savez(saved, body=np.concatenate([g[1] for g in got]), chest=np.concatenate([g[2] for g in got]))
+        np.savez(saved, clips=clips["clip"].to_numpy(str), body=np.concatenate([g[1] for g in got]), chest=np.concatenate([g[2] for g in got]))
     z = np.load(saved)
     return pd.read_parquet(saved.with_suffix(".parquet")), z["body"], z["chest"]
 
@@ -114,9 +114,11 @@ def solve(rows: pd.DataFrame, evidence: np.ndarray, column: dict[int, int], five
     for k, g in rows.groupby("chunk"):
         if not five.get(k):
             continue
-        ids = g["player"].value_counts().index[:5].to_numpy()
+        # the scorer sometimes has four in for a moment, so only name as many as there are
+        most = max(len(f) for f in five[k])
+        ids = g["player"].value_counts().index[:most].to_numpy()
         e = np.stack([evidence[g.index[g["player"] == i]].sum(0) for i in ids]) * TRUST
-        states = np.array(sorted({p for f in five[k] for p in permutations([column[n] for n in f], len(ids))}))
+        states = np.array(sorted({p for f in five[k] if len(f) >= len(ids) for p in permutations([column[n] for n in f], len(ids))}))
         steps.append((g, ids, states, e[np.arange(len(ids)), states].sum(1)))
     if not steps:
         return out

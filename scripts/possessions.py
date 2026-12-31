@@ -15,6 +15,7 @@ Writes:
 
 Usage:
     python scripts/possessions.py --game 3708160
+    python scripts/possessions.py --game 3708160 --no-film     (only needs play_by_play.py and lineups.py)
 """
 from __future__ import annotations
 
@@ -40,9 +41,11 @@ def split(ev: pd.DataFrame) -> pd.DataFrame:
         made = o["event"].isin(SHOTS) & (o["result"] == "make")
         # after a basket or turnover it's the other team's ball, unless it's the free throw that goes with it
         over = (made | (o["event"] == "TURNOVER")).shift(fill_value=False)
-        and_one = (o["event"] == "FT") & (o["clock"].shift() - o["clock"] <= 3)
+        fouls = h[h["event"].str.startswith("FOUL")]
+        fouled = np.array([((fouls["team"] != t) & (fouls["clock"] == c)).any() for t, c in zip(o["team"], o["clock"].shift())], bool)
+        and_one = (o["event"] == "FT") & ((o["clock"].shift() - o["clock"] <= 3) | fouled)
         new = (o["team"] != o["team"].shift()) | (over & ~and_one)
-        since, start = 1200, "start of half"
+        since, start = 1200 if half <= 2 else 300, "start of half"
         for _, g in o.groupby(new.cumsum()):
             team, last = g["team"].iloc[0], g.iloc[-1]
             shots, fts = g[g["event"].isin(SHOTS)], g[g["event"] == "FT"]
@@ -110,7 +113,11 @@ def add_film(p: pd.DataFrame, ev: pd.DataFrame, clock: pd.DataFrame) -> None:
 def hoops(ev: pd.DataFrame) -> dict[tuple[int, str], float]:
     """Which end each team shoots at each half, going by where their tracked shots came from."""
     s = ev[ev["event"].isin(SHOTS) & (ev["how"] == "shot") & (ev["event"] != "3PTR")]
-    return {(h, t): 94 - HOOP_FT if g["court_y"].median() > 47 else HOOP_FT for (h, t), g in s.groupby(["half", "team"])}
+    # teams go opposite ways and switch at half (overtime stays the same), so every shot says the same one thing
+    way = np.where(s["court_y"] > 47, 1, -1) * np.where(s["team"] == "home", 1, -1) * np.where(s["half"] == 1, 1, -1)
+    first = 1 if way.sum() >= 0 else -1
+    return {(h, t): 94 - HOOP_FT if first * (1 if t == "home" else -1) * (1 if h == 1 else -1) > 0 else HOOP_FT
+            for h in ev["half"].unique() for t in OTHER}
 
 
 def floor(p: pd.DataFrame, ev: pd.DataFrame, clips: pd.DataFrame, home: str) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -148,20 +155,24 @@ def main(argv: list[str]) -> int:
     a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     a.add_argument("--game", required=True, help="Synergy game id, like 3708160")
     a.add_argument("--home", choices=["light", "dark"], default="light", help="Home jersey color")
+    a.add_argument("--no-film", action="store_true", help="Possessions from the play by play alone")
     args = a.parse_args(argv)
     need = {"ev": PBP / f"{args.game}_named.csv", "lines": PBP / f"{args.game}_lineups.csv",
             "clock": Path("data/clock") / f"{args.game}.csv", "clips": POS / f"g{args.game}_clips.csv"}
+    if args.no_film:
+        need = {"ev": PBP / f"{args.game}.csv", "lines": need["lines"]}
     for f in need.values():
         if not f.exists():
             print(f"not found: {f}", file=sys.stderr)
             return 2
-    ev, lines, clock, clips = (pd.read_csv(f) for f in need.values())
+    ev, lines, *film = (pd.read_csv(f) for f in need.values())
     p = split(ev)
     add_lineups(p, lines)
-    add_film(p, ev, clock)
-    f, held = floor(p, ev, clips, args.home)
-    looks = f.groupby("possession")["time_s"].nunique() / 5
-    p["tracked"] = (p["possession"].map(looks) / (p["film_end"] - p["film_start"]).clip(lower=0.2)).clip(upper=1).fillna(0).round(2)
+    if film:
+        add_film(p, ev, film[0])
+        f, held = floor(p, ev, film[1], args.home)
+        looks = f.groupby("possession")["time_s"].nunique() / 5
+        p["tracked"] = (p["possession"].map(looks) / (p["film_end"] - p["film_start"]).clip(lower=0.2)).clip(upper=1).fillna(0).round(2)
 
     print("team  possessions  formula  points  final  per possession")
     for t, g in p.groupby("offense"):
@@ -172,11 +183,15 @@ def main(argv: list[str]) -> int:
         print(f"{t}  {len(g):8d}  {guess:10.1f}  {g['points'].sum():5d}  {ev[t].iloc[-1]:5d}  {g['points'].mean():10.2f}")
     same = (p["offense"] == p["offense"].shift()) & (p["half"] == p["half"].shift())
     print(f"back to back possessions by one team: {same.sum()}" + (f" (numbers {p.loc[same, 'possession'].tolist()})" if same.any() else ""))
+    OUT.mkdir(parents=True, exist_ok=True)
+    if not film:
+        p.drop(columns=["first_row", "last_row"]).to_csv(OUT / f"{args.game}_nofilm.csv", index=False)
+        print(f"wrote {OUT / args.game}_nofilm.csv")
+        return 0
     print(f"on film {p['segment'].notna().sum()} of {len(p)}, tracked for {(p['tracked'] * p['seconds']).sum() / p['seconds'].sum():.0%} of their time")
     enough = held[held["n"] >= 30]
     print(f"ball tracker has the offense holding it {held['right'].sum() / held['n'].sum():.0%} of the time, "
           f"most of the time in {(enough['right'] / enough['n'] > 0.5).mean():.0%} of {len(enough)} possessions")
-    OUT.mkdir(parents=True, exist_ok=True)
     p.drop(columns=["first_row", "last_row"]).to_csv(OUT / f"{args.game}.csv", index=False)
     f.round(2).to_parquet(OUT / f"{args.game}_floor.parquet", index=False)
     print(f"wrote {OUT / args.game}.csv and _floor.parquet")

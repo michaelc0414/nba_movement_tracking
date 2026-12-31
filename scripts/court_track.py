@@ -149,7 +149,10 @@ def smooth_court(cam: np.ndarray, court: np.ndarray, xy: np.ndarray, conf: np.nd
         good = idx[agree[idx].sum(1) >= 4]
         if len(good):
             nearest = np.abs(idx[:, None] - good[None, :]).min(1)
-            ok[idx] = nearest <= MAX_GAP_S * fps
+            # no landmarks at all for a while is a closeup, not a gap to fill in
+            k = min(max(int(fps * 0.5), 1), len(idx))
+            seen = np.convolve(use[idx].sum(1) >= 2, np.ones(k), "same") > 0
+            ok[idx] = (nearest <= MAX_GAP_S * fps) & seen
     return H, ok, agree
 
 

@@ -33,17 +33,19 @@ def roster(text: str) -> pd.DataFrame:
             team += 1
         m = ROW.match(line)
         if m and 0 <= team <= 1:
-            rows.append((("away", "home")[team], int(m[1]), m[2].strip().upper(), bool(m[3]), int(m[4])))
-    return pd.DataFrame(rows, columns=["team", "number", "player", "starter", "min"]).drop_duplicates(["team", "number"])
+            rows.append((("away", "home")[team], int(m[1]), m[2].strip().upper(), bool(m[3]), int(m[4]), m[2].strip()))
+    return pd.DataFrame(rows, columns=["team", "number", "player", "starter", "min", "spelled"]).drop_duplicates(["team", "number"])
 
 
 def lineups(events: pd.DataFrame, who: pd.DataFrame, half_s: float = 1200) -> pd.DataFrame:
     rows = []
     for team, r in who.groupby("team"):
-        number = dict(zip(r["player"], r["number"]))
+        # long names get cut off in the play by play, so match on the start of the name
+        number = {n: next((k for p, k in zip(r["player"], r["number"]) if p.startswith(n)), None)
+                  for n in events.loc[events["team"] == team, "player"].dropna().unique()}
         on = set(r.loc[r["starter"], "number"])
         for half in sorted(events["half"].unique()):
-            since = half_s
+            since = half_s if half <= 2 else 300
             subs = events[(events["team"] == team) & (events["half"] == half) & events["event"].isin(["SUB IN", "SUB OUT"])]
             for clock, g in subs.groupby("clock", sort=False):
                 if clock < since:

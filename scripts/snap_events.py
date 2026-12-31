@@ -236,6 +236,10 @@ def main(argv: list[str]) -> int:
     done = c["clip"].map(lambda n: (POS / f"{n}_events.csv").exists())
     print(f"{done.sum()} of {len(c)} clips tracked")
     c = c[done]
+    clock = Path("data/clock") / f"{args.game}.csv"
+    if clock.exists() and "off_s" in pd.read_csv(clock, nrows=1):         # worked out, not read, so it needs more room
+        global LATE_S, LATE_SD, WINDOW
+        LATE_S, LATE_SD, WINDOW = 0.6, 2.5, (-6, 8)
     color = {"home": args.home, "away": "dark" if args.home == "light" else "light"}
     on = pd.concat([f[(f["segment"] == k.segment) & f["film_s"].between(k.start, k.end)] for k in c.itertuples()]).index
     out = snap(f, c, color, args.check)

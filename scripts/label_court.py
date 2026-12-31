@@ -43,6 +43,7 @@ point is better than a wrong one.
 Usage:
     python scripts/label_court.py
     python scripts/label_court.py --every 2      # only every other frame
+    python scripts/label_court.py --list data/labeling/vanguard.txt
 """
 from __future__ import annotations
 
@@ -100,8 +101,11 @@ def project(H: np.ndarray, pts: np.ndarray) -> np.ndarray:
 class CourtLabeler:
     """Matplotlib window: frame on the left, court diagram on the right."""
 
-    def __init__(self, root: Path, start: str | None, every: int) -> None:
+    def __init__(self, root: Path, start: str | None, every: int, only: Path | None = None) -> None:
         self.images = sorted((root / "images").glob("*.jpg"))[::every]
+        if only:
+            names = set(only.read_text().split())
+            self.images = [p for p in self.images if p.stem in names]
         self.json_dir = root / "court" / "labels"
         self.json_dir.mkdir(parents=True, exist_ok=True)
         self.show_overlay = True
@@ -442,11 +446,12 @@ def main(argv: list[str]) -> int:
     p.add_argument("--root", type=Path, default=Path("data/labeling"))
     p.add_argument("--start", default=None, help="Image name to open first")
     p.add_argument("--every", type=int, default=1, help="Only label every Nth frame")
+    p.add_argument("--list", type=Path, default=None, help="Text file of image names, to only label those")
     args = p.parse_args(argv)
     if not list((args.root / "images").glob("*.jpg")):
         print(f"no images in {args.root / 'images'}; run sample_frames.py first", file=sys.stderr)
         return 2
-    CourtLabeler(args.root, args.start, max(args.every, 1))
+    CourtLabeler(args.root, args.start, max(args.every, 1), args.list)
     plt.show()
     return 0
 
